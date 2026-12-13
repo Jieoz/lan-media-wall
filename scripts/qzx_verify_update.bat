@@ -65,10 +65,8 @@ echo device %SERIAL% - verifying pm-install-r update of %PKG% (no reboot)
 echo ==============================================================
 
 REM --- before: versionCode + uptime ---
-set "BEFORE_VC="
-for /f "tokens=2 delims==" %%V in ('adb -s %SERIAL% shell "dumpsys package %PKG% ^| grep versionCode=" 2^>nul') do (
-  if not defined BEFORE_VC for /f "tokens=1" %%W in ("%%V") do set "BEFORE_VC=%%W"
-)
+call :read_pm_version BEFORE
+if errorlevel 1 exit /b 1
 set "BEFORE_UP="
 for /f "tokens=1" %%U in ('adb -s %SERIAL% shell cat /proc/uptime 2^>nul') do if not defined BEFORE_UP set "BEFORE_UP=%%U"
 echo   before: versionCode=%BEFORE_VC% uptime=%BEFORE_UP%s
@@ -90,11 +88,10 @@ adb -s %SERIAL% shell "rm -f %STAGE%" >nul 2>&1
 REM let PM settle
 ping -n 4 127.0.0.1 >nul
 
-set "AFTER_VC="
-set "AFTER_VN="
-for /f "tokens=1,2 delims== " %%V in ('adb -s %SERIAL% shell dumpsys package %PKG% 2^>nul') do (
-  if "%%V"=="versionCode" set "AFTER_VC=%%W"
-  if "%%V"=="versionName" set "AFTER_VN=%%W"
+call :read_pm_version AFTER
+if errorlevel 1 (
+  del "%PMLOG%" >nul 2>&1
+  exit /b 1
 )
 set "AFTER_UP="
 for /f "tokens=1" %%U in ('adb -s %SERIAL% shell cat /proc/uptime 2^>nul') do if not defined AFTER_UP set "AFTER_UP=%%U"
@@ -141,3 +138,30 @@ if "%OK%"=="1" (
   exit /b 1
 )
 exit /b 0
+
+:read_pm_version
+REM Take one snapshot. Count fields BEFORE parsing so even identical repeats,
+REM malformed earlier values and a second assignment on one line are fatal.
+set "%~1_VC="
+set "%~1_VN="
+set "PMVERSION=%TEMP%\lmw_version_%RANDOM%_%RANDOM%.txt"
+powershell -NoProfile -NonInteractive -Command ^
+  "$ErrorActionPreference='Stop'; $rows = & adb -s $env:SERIAL shell dumpsys package $env:PKG; if ($LASTEXITCODE -ne 0) { exit 1 };" ^
+  "$dump = $rows -join [Environment]::NewLine; if ([regex]::Matches($dump,'\bversionCode\b').Count -ne 1 -or [regex]::Matches($dump,'\bversionName\b').Count -ne 1) { exit 1 };" ^
+  "$code = [regex]::Match($dump,'(?m)^[ \t]*versionCode=([0-9]+)(?:[ \t]+\w+=[^ \t\r\n]+)*[ \t]*\r?$');" ^
+  "$name = [regex]::Match($dump,'(?m)^[ \t]*versionName=([A-Za-z0-9._+-]+)\r?$');" ^
+  "if (-not $code.Success -or -not $name.Success) { exit 1 }; Write-Output ($code.Groups[1].Value + ' ' + $name.Groups[1].Value)" > "%PMVERSION%"
+if errorlevel 1 goto invalid_version
+for /f "usebackq tokens=1,2" %%V in ("%PMVERSION%") do (
+  set "%~1_VC=%%V"
+  set "%~1_VN=%%W"
+)
+if not defined %~1_VC goto invalid_version
+if not defined %~1_VN goto invalid_version
+del "%PMVERSION%" >nul 2>&1
+exit /b 0
+
+:invalid_version
+del "%PMVERSION%" >nul 2>&1
+echo   FAIL: %~1 invalid or ambiguous package version
+exit /b 1

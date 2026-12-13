@@ -30,6 +30,72 @@ def junit_cases(path):
     return cases
 
 
+def flutter_cases(path):
+    # Runtime IDs are local to a single invocation and vary with scheduling.
+    suites = {}
+    pending = {}
+    finished = set()
+    done = False
+    for line in Path(path).read_text(encoding='utf-8').splitlines():
+        if not line.strip():
+            continue
+        if done:
+            raise ValueError('events after terminal done event')
+        event = json.loads(line)
+        # Flutter multiplexes daemon notifications and Dart test events.
+        if (isinstance(event, list) and len(event) == 1 and isinstance(event[0], dict)
+                and event[0].get('event') == 'test.startedProcess'):
+            continue
+        if not isinstance(event, dict) or not isinstance(event.get('type'), str):
+            raise ValueError('invalid Flutter event')
+        kind = event['type']
+        if kind == 'error':
+            raise ValueError(f'Flutter error: {event}')
+        if kind == 'suite':
+            suite = event.get('suite')
+            if not isinstance(suite, dict) or type(suite.get('id')) is not int or suite['id'] in suites:
+                raise ValueError('invalid or duplicate Flutter suite ID')
+            source = suite.get('path')
+            if not isinstance(source, str):
+                raise ValueError('missing Flutter suite path')
+            # Strip checkout-specific prefixes but retain subdirectories under test/.
+            _, marker, relative = ('/' + source.replace('\\', '/')).partition('/test/')
+            if not marker or not relative.endswith('.dart') or {'', '.', '..'} & set(relative.split('/')):
+                raise ValueError(f'invalid Flutter suite path: {source}')
+            suites[suite['id']] = 'test/' + relative
+        elif kind == 'testStart':
+            test = event.get('test')
+            if not isinstance(test, dict) or type(test.get('id')) is not int:
+                raise ValueError('invalid Flutter testStart ID')
+            number, suite_id, name = test['id'], test.get('suiteID'), test.get('name')
+            if number in pending or number in finished:
+                raise ValueError('duplicate Flutter testStart ID')
+            if type(suite_id) is not int or suite_id not in suites or not isinstance(name, str) or not name.strip():
+                raise ValueError('invalid Flutter test suite or name')
+            pending[number] = suites[suite_id] + '::' + name
+        elif kind == 'testDone':
+            number = event.get('testID')
+            if type(number) is not int or number not in pending:
+                raise ValueError('unmatched Flutter testDone ID')
+            key = pending.pop(number)
+            finished.add(number)
+            skipped = event.get('skipped', False)
+            failed = event.get('result') != 'success'
+            if event.get('hidden', False):
+                if skipped or failed:
+                    raise ValueError('failed or skipped hidden Flutter test')
+                continue
+            yield key, skipped, failed
+        elif kind == 'done':
+            if event.get('success') is not True:
+                raise ValueError('flutter suite failed')
+            done = True
+    if not done:
+        raise ValueError('missing successful terminal done event')
+    if pending:
+        raise ValueError(f'unfinished Flutter tests: {list(pending.values())}')
+
+
 def inspect_reports(fmt, pattern, expected_ids=None):
     paths=sorted(glob.glob(pattern, recursive=True))
     if not paths: raise ValueError('no test reports: '+pattern)
@@ -39,40 +105,21 @@ def inspect_reports(fmt, pattern, expected_ids=None):
             for case in junit_cases(path):
                 if not case.get('name', '').strip():
                     raise ValueError(f'{path}: missing testcase name')
+                if not case.get('classname', '').strip():
+                    raise ValueError(f'{path}: missing testcase classname')
                 # A copy in a different XML file is still the same test.
                 key=case.get('classname','')+'::'+case.get('name')
                 ids.append(key)
                 if case.find('failure') is not None or case.find('error') is not None: failures.append(key)
                 if case.find('skipped') is not None: skipped.append(key)
         else:
-            done = False
             initial_count = len(ids)
-            for line in Path(path).read_text(encoding='utf-8').splitlines():
-                if not line.strip():
-                    continue
-                if done:
-                    raise ValueError('events after terminal done event')
-                event=json.loads(line)
-                # Flutter multiplexes daemon notifications and Dart test events.
-                if isinstance(event, list) and len(event) == 1 and isinstance(event[0], dict) and event[0].get('event') == 'test.startedProcess':
-                    continue
-                if not isinstance(event, dict) or not isinstance(event.get('type'), str):
-                    raise ValueError('invalid Flutter event')
-                if event.get('type')=='error': failures.append(str(event))
-                if event.get('type')=='done':
-                    done=event.get('success') is True
-                    if not done: raise ValueError('flutter suite failed')
-                if event.get('type')=='testDone':
-                    if type(event.get('testID')) is not int:
-                        raise ValueError('invalid Flutter testID')
-                    if event.get('hidden', False):
-                        if event.get('skipped') or event.get('result') != 'success':
-                            raise ValueError('failed or skipped hidden Flutter test')
-                        continue
-                    key=str(event['testID']); ids.append(key)
-                    if event.get('skipped'): skipped.append(key)
-                    elif event.get('result')!='success': failures.append(key)
-            if not done: raise ValueError('missing successful terminal done event')
+            for key, skip, failed in flutter_cases(path):
+                ids.append(key)
+                if skip:
+                    skipped.append(key)
+                elif failed:
+                    failures.append(key)
             if len(ids) == initial_count: raise ValueError('zero actual testcases')
     if not ids: raise ValueError('zero actual testcases')
     if len(ids)!=len(set(ids)): raise ValueError('duplicate testcase IDs')
@@ -111,7 +158,7 @@ def read_expected_ids(path, fmt):
 
 def main():
     p=argparse.ArgumentParser(); p.add_argument('format',choices=['junit','flutter']); p.add_argument('pattern'); p.add_argument('--output')
-    p.add_argument('--expected-ids', type=Path, help='one ID per line (classname::name for JUnit), or a .json list/summary')
+    p.add_argument('--expected-ids', type=Path, help='one ID per line (classname::name or test/path.dart::full name), or a .json list/summary')
     args=p.parse_args()
     try:
         expected = read_expected_ids(args.expected_ids, args.format) if args.expected_ids else None
