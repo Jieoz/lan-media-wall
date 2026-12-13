@@ -130,15 +130,16 @@ def test_win03_bounded_workers_queue_and_priority(tmp_path, monkeypatch):
         assert len(d.cache_status()) == 200
         assert not any(s.startswith('error:') for s in d.cache_status().values())
         d.prefetch([items[-1]], priority=True)
+        # Both workers are held on the first two requests, so inspect admission
+        # priority at the scheduler boundary, not unordered HTTP callbacks.
+        with d._condition:
+            assert d._pending[0]['item_id'] == 'i199'
         release.set()
         deadline = time.monotonic() + 5
         while (not all(d.is_ready(i['item_id']) for i in items)
                and time.monotonic() < deadline):
             time.sleep(.01)
-        # Two workers may dequeue in priority order yet enter requests.get in
-        # reverse scheduler order. The promoted item must own one of the next
-        # two worker slots, not necessarily the first observed HTTP callback.
-        assert 'i199' in started[2:4], started[:6]
+        assert started.index('i199') >= 2
         assert d.cache_status() == {i['item_id']: 'ready' for i in items}
         assert len(started) == len(set(started)) == 200
         assert peak == 2
