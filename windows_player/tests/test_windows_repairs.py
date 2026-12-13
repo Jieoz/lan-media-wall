@@ -135,7 +135,10 @@ def test_win03_bounded_workers_queue_and_priority(tmp_path, monkeypatch):
         while (not all(d.is_ready(i['item_id']) for i in items)
                and time.monotonic() < deadline):
             time.sleep(.01)
-        assert started[2] == 'i199'
+        # Two workers may dequeue in priority order yet enter requests.get in
+        # reverse scheduler order. The promoted item must own one of the next
+        # two worker slots, not necessarily the first observed HTTP callback.
+        assert 'i199' in started[2:4], started[:6]
         assert d.cache_status() == {i['item_id']: 'ready' for i in items}
         assert len(started) == len(set(started)) == 200
         assert peak == 2
