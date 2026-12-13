@@ -10,6 +10,8 @@ import json
 import re
 import shutil
 import subprocess
+import tempfile
+import urllib.request
 from pathlib import Path
 
 
@@ -197,6 +199,70 @@ def verify_android_apks(
             raise ValueError(f"{apk}: signer certificate SHA-256 mismatch")
 
 
+# Immutable previous release, independent of a mutable repository cert override.
+# SHA-256 values are the public GitHub release asset digests for v1.19.14.
+PREVIOUS_RELEASE_APKS = {
+    "app-release.apk": (
+        "https://github.com/Jieoz/lan-media-wall/releases/download/v1.19.14/"
+        "LANMediaWall-v1.19.14-Player-Android.apk",
+        "205818fea9bc4411c9ea0a523d89ff98d83f6281b84abdd34b5132e8562e47c7",
+    ),
+    "app-arm64-v8a-release.apk": (
+        "https://github.com/Jieoz/lan-media-wall/releases/download/v1.19.14/"
+        "LANMediaWall-v1.19.14-Controller-ARM64-v8a.apk",
+        "ad5c738fa76805646784b159838dc9d4cede3b6185516ecdbeb0c7a2e3c42d79",
+    ),
+}
+
+
+class _HTTPSOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.startswith("https://"):
+            raise ValueError("previous release redirect must use HTTPS")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_previous_release(destination: Path) -> None:
+    """Public HTTPS only: never read/use a GitHub token, even on redirects."""
+    destination.mkdir(parents=True, exist_ok=True)
+    opener = urllib.request.build_opener(_HTTPSOnlyRedirect())
+    for name, (url, digest) in PREVIOUS_RELEASE_APKS.items():
+        if not url.startswith("https://"):
+            raise ValueError("previous release download must use HTTPS")
+        path = destination / name
+        with opener.open(urllib.request.Request(url), timeout=60) as response, path.open("wb") as stream:
+            shutil.copyfileobj(response, stream)
+        if _sha256(path) != digest:
+            path.unlink()
+            raise ValueError(f"{name}: previous release SHA-256 mismatch")
+
+
+def verify_previous_release(
+    source: Path, *, build: int, candidate_version: str, expected_cert_sha256: str,
+    aapt2: str, apksigner: str, runner=subprocess.run,
+) -> dict:
+    if {p.name for p in source.glob("*.apk")} != set(PREVIOUS_RELEASE_APKS):
+        raise ValueError("previous release APK set must contain Player and Controller ARM64")
+    # Reuse the same real aapt/apksigner verifier as the candidate; previous
+    # Flutter ARM64 code is 2000 + 1204, whereas the Player code is 1204.
+    verify_android_apks(source, version="1.19.14", build=1204,
+                        expected_cert_sha256=expected_cert_sha256,
+                        aapt2=aapt2, apksigner=apksigner, runner=runner)
+    try:
+        candidate_parts = tuple(int(part) for part in candidate_version.split("."))
+        previous_parts = (1, 19, 14)
+    except (AttributeError, ValueError) as exc:
+        raise ValueError("candidate version must be X.Y.Z") from exc
+    if len(candidate_parts) != 3 or candidate_parts <= previous_parts:
+        raise ValueError("candidate version must be newer than v1.19.14")
+    if build <= 1204:
+        raise ValueError("candidate build must be strictly greater than v1.19.14 build 1204")
+    return {"tag": "v1.19.14", "build": 1204,
+            "candidate_version": candidate_version,
+            "signer_sha256": _normalise_cert(expected_cert_sha256),
+            "apks": {name: digest for name, (_, digest) in PREVIOUS_RELEASE_APKS.items()}}
+
+
 def promote(source: Path, output: Path, tag: str) -> list[Path]:
     if not source.is_dir():
         raise ValueError(f"artifact source directory does not exist: {source}")
@@ -305,6 +371,16 @@ def main() -> None:
         aapt2=args.aapt2,
         apksigner=args.apksigner,
     )
+    with tempfile.TemporaryDirectory(prefix="lmw-previous-release-") as previous:
+        fetch_previous_release(Path(previous))
+        continuity = verify_previous_release(
+            Path(previous), build=build, candidate_version=version,
+            expected_cert_sha256=args.expected_cert_sha256,
+            aapt2=args.aapt2, apksigner=args.apksigner,
+        )
+    test_receipt_path = args.output.parent / "CONTINUITY_RECEIPT.json"
+    test_receipt_path.write_text(json.dumps(continuity, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print("previous release continuity verified: " + json.dumps(continuity, sort_keys=True))
     promoted = promote(args.source, args.output, args.tag)
     try:
         runs = {name: int(run_id) for name, run_id in (item.split("=", 1) for item in args.run)}

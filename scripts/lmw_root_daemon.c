@@ -421,14 +421,7 @@ static const char *lmw_legacy_backup_path(void) { return LMW_LEGACY_BACKUP_APK; 
 static mode_t lmw_legacy_target_mode(void) { return 0644; }
 
 typedef enum { BACKUP_ABSENT = 0, BACKUP_PENDING_COMMIT = 1 } lmw_backup_state;
-// Pure: should a leftover backup from a previous COMPLETED stage be deleted
-// before starting a new stage? target+backup both present means the new APK is
-// already live and the backup is only the pre-upgrade copy waiting for commit.
-// Blocking here permanently bricks the second OTA on legacy-path boxes
-// (§field-and-b2b90f28f7: 1174→1175 → legacy_activation_failed).
-static int lmw_legacy_should_commit_stale_backup(int target_exists, int backup_exists) {
-    return target_exists && backup_exists;
-}
+
 // Pure: target missing but backup present means a prior stage crashed after
 // target→backup and before temp→target; restore first.
 static int lmw_legacy_should_restore_orphan_backup(int target_exists, int backup_exists) {
@@ -699,15 +692,12 @@ static int lmw_legacy_stage(const char *verified_apk) {
     }
     int had_old = lstat(lmw_legacy_target_path(), &oldst) == 0;
     if (had_old && (!S_ISREG(oldst.st_mode) || S_ISLNK(oldst.st_mode))) return 0;
+    // Presence is not adoption. Only the existing verified reconcile may commit
+    // a pending backup; until then reject another stage and keep known-good A.
+    if (had_old && access(lmw_legacy_backup_path(), F_OK) == 0) return 0;
     if (unlink(lmw_legacy_temp_path()) != 0 && errno != ENOENT) return 0;
     if (lmw_copy_regular(verified_apk, lmw_legacy_temp_path()) != 0) goto fail;
     if (chmod(lmw_legacy_temp_path(), lmw_legacy_target_mode()) != 0) goto fail;
-    // Previous successful stage left a backup. Commit it so this new stage can
-    // take a fresh backup of the currently-live APK. Do NOT fail-closed forever.
-    if (lmw_legacy_should_commit_stale_backup(
-            had_old, access(lmw_legacy_backup_path(), F_OK) == 0)) {
-        if (unlink(lmw_legacy_backup_path()) != 0) goto fail;
-    }
     if (had_old && rename(lmw_legacy_target_path(), lmw_legacy_backup_path()) != 0) goto fail;
     if (rename(lmw_legacy_temp_path(), lmw_legacy_target_path()) != 0) goto restore;
     sync();
@@ -984,6 +974,43 @@ static int lmw_mode_can_reboot(lmw_cli_mode_t m) {
 #include <sys/reboot.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <poll.h>
+#include <limits.h>
+
+#ifndef LMW_REQUEST_TIMEOUT_MS
+#define LMW_REQUEST_TIMEOUT_MS 1500
+#endif
+#ifndef LMW_CANDIDATE_TIMEOUT_MS
+#define LMW_CANDIDATE_TIMEOUT_MS 5000
+#endif
+
+static int64_t lmw_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+// One complete, bounded protocol line; partial EOF/oversize/NUL fails closed.
+// A single absolute monotonic deadline also bounds slow-drip clients.
+static ssize_t lmw_read_line_until(int fd, char *buf, size_t cap, int64_t deadline) {
+    size_t used = 0;
+    while (used + 1 < cap) {
+        int64_t now = lmw_now_ms();
+        if (now < 0 || now >= deadline) { errno = ETIMEDOUT; return -1; }
+        struct pollfd p = {fd, POLLIN, 0};
+        int64_t left = deadline - now;
+        int rc = poll(&p, 1, left > INT_MAX ? INT_MAX : (int)left);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc <= 0) { errno = ETIMEDOUT; return -1; }
+        char c;
+        ssize_t n = recv(fd, &c, 1, MSG_DONTWAIT);
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+        if (n != 1 || c == '\0') return -1;
+        buf[used++] = c;
+        if (c == '\n') { buf[used] = '\0'; return (ssize_t)used; }
+    }
+    return -1;
+}
 
 static int lmw_copy_regular(const char *src, const char *dst) {
     // O_NOFOLLOW: refuse if src is a symlink (defense against a swapped path).
@@ -1221,6 +1248,9 @@ static lmw_candidate_probe lmw_run_candidate_probe(const char *candidate_path) {
     // generic privileged chmod primitive.
     if (!lmw_prepare_candidate_exec(candidate_path)) return result;
 
+    int64_t start = lmw_now_ms();
+    if (start < 0) return result;
+    int64_t deadline = start + LMW_CANDIDATE_TIMEOUT_MS;
     pid_t pid = fork();
     if (pid < 0) return result;
     if (pid == 0) {
@@ -1240,8 +1270,8 @@ static lmw_candidate_probe lmw_run_candidate_probe(const char *candidate_path) {
     addr.sun_path[0] = '\0';
     memcpy(addr.sun_path + 1, sockname, nlen);
     socklen_t alen = offsetof(struct sockaddr_un, sun_path) + 1 + nlen;
-    for (int attempt = 0; attempt < 50; attempt++) {
-        fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    while (lmw_now_ms() >= 0 && lmw_now_ms() < deadline) {
+        fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
         if (fd >= 0 && connect(fd, (struct sockaddr *)&addr, alen) == 0) break;
         if (fd >= 0) { close(fd); fd = -1; }
         usleep(100000); // 100ms; up to ~5s total for the candidate to bind
@@ -1249,14 +1279,30 @@ static lmw_candidate_probe lmw_run_candidate_probe(const char *candidate_path) {
     if (fd >= 0) {
         char reply[512] = {0};
         if (write(fd, "PROBE\n", 6) == 6) {
-            ssize_t r = read(fd, reply, sizeof(reply) - 1);
+            ssize_t r = lmw_read_line_until(fd, reply, sizeof(reply), deadline);
             if (r > 0) { reply[r] = '\0'; result = lmw_parse_candidate_probe(reply); }
         }
         close(fd);
     }
-    // Reap the candidate (it exits after answering one PROBE, or crashed).
+    // The SAME deadline covers child exit. Kill/reap only this forked PID;
+    // a valid reply followed by a hang is not a successful candidate proof.
     int status = 0;
-    waitpid(pid, &status, 0);
+    for (;;) {
+        pid_t done = waitpid(pid, &status, WNOHANG);
+        if (done == pid) {
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+                memset(&result, 0, sizeof(result));
+            return result;
+        }
+        if (done < 0 && errno != EINTR) break;
+        int64_t now = lmw_now_ms();
+        if (now < 0 || now >= deadline) break;
+        usleep(10000);
+    }
+    kill(pid, SIGKILL);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    memset(&result, 0, sizeof(result));
+    errno = ETIMEDOUT;
     return result;
 }
 
@@ -1270,9 +1316,15 @@ static int lmw_daemon_apply_candidate(const char *candidate, const char *install
                                       const char *backup, const char *expected_sha,
                                       int *restored_out) {
     if (restored_out) *restored_out = 1; // no swap yet ⇒ live binary intact
-    // Fresh backup of the CURRENT live binary (remove any stale one first).
+    // Preserve executable metadata independently of APK staging's 0644 policy.
+    struct stat oldst;
+    char old_hex[65];
+    if (lstat(install, &oldst) != 0 || !S_ISREG(oldst.st_mode) ||
+        !(oldst.st_mode & 0111) || lmw_sha256_file(install, old_hex) != 0) return 0;
     unlink(backup);
-    if (lmw_copy_regular(install, backup) != 0) return 0; // could not protect rollback
+    if (lmw_copy_regular(install, backup) != 0) return 0;
+    if (chown(backup, oldst.st_uid, oldst.st_gid) != 0 ||
+        chmod(backup, oldst.st_mode & 07777) != 0) { unlink(backup); return 0; }
     // Stage the candidate beside the target under a temp name, then atomic rename.
     char staged[LMW_MAX_PATH];
     if ((size_t)snprintf(staged, sizeof(staged), "%s.lmw-new", install) >= sizeof(staged)) {
@@ -1288,8 +1340,16 @@ static int lmw_daemon_apply_candidate(const char *candidate, const char *install
     char live_hex[65];
     if (lmw_sha256_file(install, live_hex) != 0 || !lmw_hex_eq_ci(live_hex, expected_sha)) {
         // Roll back: restore the pre-update binary from backup.
-        if (rename(backup, install) == 0) { sync(); if (restored_out) *restored_out = 1; }
-        else if (restored_out) *restored_out = 0; // rollback failed — degraded box
+        int restored = rename(backup, install) == 0;
+        struct stat st;
+        char restored_hex[65];
+        restored = restored && lstat(install, &st) == 0 && S_ISREG(st.st_mode) &&
+            (st.st_mode & 07777) == (oldst.st_mode & 07777) &&
+            st.st_uid == oldst.st_uid && st.st_gid == oldst.st_gid &&
+            access(install, X_OK) == 0 && lmw_sha256_file(install, restored_hex) == 0 &&
+            lmw_hex_eq_ci(restored_hex, old_hex);
+        sync();
+        if (restored_out) *restored_out = restored;
         return 0;
     }
     return 1; // success; backup retained until caller commits post-proof
@@ -1642,7 +1702,8 @@ static void lmw_serve(int listen_fd) {
         int allowed = lmw_read_allowed_uid(LMW_UID_FILE);
         int peer = lmw_get_peer_uid(fd);
         char line[LMW_MAX_LINE];
-        ssize_t n = read(fd, line, sizeof(line) - 1);
+        ssize_t n = lmw_read_line_until(fd, line, sizeof(line),
+                                       lmw_now_ms() + LMW_REQUEST_TIMEOUT_MS);
         if (n <= 0) { close(fd); continue; }
         line[n] = '\0';
         lmw_request req;

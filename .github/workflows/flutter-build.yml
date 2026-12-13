@@ -43,7 +43,23 @@ jobs:
 
       - name: Unit tests
         working-directory: remote_flutter
-        run: flutter test
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ../test-receipts
+          flutter test --machine | tee ../test-receipts/flutter.jsonl
+
+      - name: Validate Flutter actual test counts
+        run: python3 scripts/check_test_report.py flutter test-receipts/flutter.jsonl --output test-receipts/flutter-summary.json
+
+      - name: Upload Flutter test receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-test-receipts
+          path: test-receipts/
+          if-no-files-found: error
+          retention-days: 7
 
   build-apk:
     needs: analyze-test

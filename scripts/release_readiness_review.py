@@ -183,7 +183,8 @@ def gate_dart(repo, cfg):
         if have:
             rc, out, err = sh(["dart", "analyze", "--no-fatal-infos"], cwd=os.path.join(repo, d), timeout=180)
             errlines = [l for l in (out + err).splitlines() if " error " in l or l.strip().startswith("error")]
-            if errlines: g.fail(f"dart analyze {d}: {len(errlines)} errors; e.g. {errlines[0][:200]}")
+            if rc != 0: g.fail(f"dart analyze {d}: rc={rc}: {(out + err)[:200]}")
+            elif errlines: g.fail(f"dart analyze {d}: {len(errlines)} errors; e.g. {errlines[0][:200]}")
             else: g.note(f"dart analyze {d}: clean")
         else:
             g.note(f"dart not installed — skipped analyze of {d} (CI must cover it)")
@@ -202,7 +203,9 @@ def gate_contract(repo, cfg):
                 present.append(rel)
             else:
                 absent.append(rel)
-        if absent and present:
+        if not files:
+            g.fail(f"key '{key}': no required contract files")
+        elif absent:
             g.fail(f"key '{key}' spelled/present in {present} but MISSING in {absent} (cross-end drift?)")
         else:
             g.note(f"key '{key}' consistent across {len(present)} files")

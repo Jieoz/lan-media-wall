@@ -30,6 +30,16 @@ if not exist "%APK%" (
 )
 
 REM Require exactly one attached device (this bat targets a single box).
+REM Read actual target APK metadata. aapt is required; never infer target version.
+set "TARGET_PKG="
+set "TARGET_VC="
+for /f "tokens=2,4 delims='" %%P in ('aapt dump badging "%APK%" 2^>nul ^| findstr /B /C:"package:"') do (
+  set "TARGET_PKG=%%P"
+  set "TARGET_VC=%%Q"
+)
+if not "%TARGET_PKG%"=="%PKG%" exit /b 2
+if not defined TARGET_VC exit /b 2
+echo(%TARGET_VC%| findstr /R /X "[0-9][0-9]*" >nul || exit /b 2
 set "SERIAL="
 for /f "skip=1 tokens=1,2" %%A in ('adb devices') do (
   if "%%B"=="device" (
@@ -86,7 +96,7 @@ for /f "tokens=1" %%U in ('adb -s %SERIAL% shell cat /proc/uptime 2^>nul') do if
 echo   after:  versionCode=%AFTER_VC% uptime=%AFTER_UP%s
 
 set "OK=1"
-findstr /C:"Success" "%PMLOG%" >nul 2>&1
+findstr /X /C:"Success" "%PMLOG%" >nul 2>&1
 if errorlevel 1 (
   echo   FAIL: pm did not report Success
   set "OK=0"
@@ -94,9 +104,17 @@ if errorlevel 1 (
 del "%PMLOG%" >nul 2>&1
 
 if "%BEFORE_VC%"=="%AFTER_VC%" (
-  echo   WARN: versionCode unchanged (%AFTER_VC%) - expected if you re-installed the SAME build;
-  echo         use a build with a HIGHER versionCode to prove activation of new code.
+  echo   INCONCLUSIVE: unchanged version - reinstall is not new-code activation.
+  set "OK=0"
 )
+if not "%AFTER_VC%"=="%TARGET_VC%" set "OK=0"
+if not defined BEFORE_VC set "OK=0"
+if not defined AFTER_VC set "OK=0"
+if not defined BEFORE_UP set "OK=0"
+if not defined AFTER_UP set "OK=0"
+REM Validate numeric input before CMD arithmetic (empty input is not zero).
+powershell -NoProfile -Command "if ($env:BEFORE_VC -notmatch '^[0-9]+$' -or $env:AFTER_VC -notmatch '^[0-9]+$' -or $env:BEFORE_UP -notmatch '^[0-9]+([.][0-9]+)?$' -or $env:AFTER_UP -notmatch '^[0-9]+([.][0-9]+)?$') { exit 1 }"
+if errorlevel 1 exit /b 1
 
 REM Uptime is a float; compare the integer seconds. A reboot resets it toward 0.
 for /f "tokens=1 delims=." %%A in ("%BEFORE_UP%") do set "B=%%A"

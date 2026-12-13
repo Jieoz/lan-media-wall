@@ -143,6 +143,36 @@ has_owner_group() {
 # Install the root daemon binary + the root-owned authorized-uid file, install a
 # ROM-supported cold-boot hook, START the daemon now, and VERIFY it over its own
 # PROBE protocol. Returns non-zero (and leaves no completion marker) on any failure.
+# Bound BOTH uploaded executable invocations and their exit, before any remount.
+# Only children created here are killed; never pkill a live daemon.
+check_daemon_candidate() {
+  (
+    candidate_log="$DAEMON_SRC.probe-$$"
+    candidate_timeout="$candidate_log.timeout"
+    candidate_pid=; probe_pid=; watchdog_pid=
+    trap 'for p in "$watchdog_pid" "$probe_pid" "$candidate_pid"; do
+      [ -n "$p" ] && kill -9 "$p" 2>/dev/null
+    done
+    for p in "$watchdog_pid" "$probe_pid" "$candidate_pid"; do
+      [ -n "$p" ] && wait "$p" 2>/dev/null
+    done
+    rm -f "$candidate_log" "$candidate_timeout"' 0
+    candidate_socket="lmw_setup_candidate_$$"
+    chmod 0755 "$DAEMON_SRC" || exit 1
+    "$DAEMON_SRC" -candidate-probe "$candidate_socket" >/dev/null 2>&1 &
+    candidate_pid=$!
+    ( sleep 1; exec "$DAEMON_SRC" -probe-socket "$candidate_socket" ) >"$candidate_log" 2>&1 &
+    probe_pid=$!
+    ( sleep 8; echo timeout >"$candidate_timeout"
+      kill -9 "$probe_pid" "$candidate_pid" 2>/dev/null ) &
+    watchdog_pid=$!
+    wait "$probe_pid"; probe_rc=$?
+    wait "$candidate_pid"; candidate_rc=$?
+    cat "$candidate_log"
+    [ ! -f "$candidate_timeout" ] && [ "$probe_rc" = 0 ] && [ "$candidate_rc" = 0 ]
+  )
+}
+
 install_daemon() {
   uid="$(pkg_uid "$PKG")"
   if [ -z "$uid" ]; then
@@ -155,16 +185,8 @@ install_daemon() {
   fi
   # Execute/probe the uploaded candidate on this ROM before touching the live path.
   # The isolated socket cannot collide with @lmw_root_daemon.
-  candidate_socket="lmw_setup_candidate_$$"
-  chmod 0755 "$DAEMON_SRC" || { echo "  ERROR: daemon candidate chmod failed" >&2; return 1; }
-  "$DAEMON_SRC" -candidate-probe "$candidate_socket" >/dev/null 2>&1 &
-  candidate_pid=$!
-  sleep 1
-  candidate_out="$("$DAEMON_SRC" -probe-socket "$candidate_socket" 2>&1)"; candidate_rc=$?
-  wait "$candidate_pid" 2>/dev/null
-  echo "  daemon candidate probe: $candidate_out"
-  if [ "$candidate_rc" != 0 ]; then
-    echo "  ERROR: uploaded daemon candidate failed execution/protocol proof." >&2
+  if ! check_daemon_candidate; then
+    echo "  ERROR: uploaded daemon candidate timeout or execution/protocol failure." >&2
     return 1
   fi
   mount -o remount,rw /system 2>/dev/null || mount -o rw,remount /system 2>/dev/null || {
@@ -426,6 +448,14 @@ start)
   echo "$before" > "$BEFORE_FILE"
   echo "  current installed versionName: ${before:-not-installed}"
 
+  # Pre-copy and compare on the target filesystem BEFORE any removal, including
+  # FORCE. Never let ENOSPC/I/O turn a normal upgrade into a missing old APK.
+  apk_stage="$DST.lmw-new"
+  rm -f "$apk_stage"
+  cp "$APK_SRC" "$apk_stage" && cmp "$APK_SRC" "$apk_stage" &&
+    chmod 644 "$apk_stage" && chown system:system "$apk_stage" || {
+      rm -f "$apk_stage"; echo "ERROR: APK staging/verification failed" >&2; exit 1;
+    }
   stale_apk=0
   ls /data/app/$PKG*.apk >/dev/null 2>&1 && stale_apk=1
   if [ "$DO_FORCE" = 1 ] || { [ "$stale_apk" = 1 ] && ! pkg_present "$PKG"; }; then
@@ -435,17 +465,29 @@ start)
     rm -rf /data/data/$PKG 2>/dev/null
     rm -f /data/app/$PKG*.apk 2>/dev/null
   elif pkg_present "$PKG"; then
-    echo "  same-signature upgrade -> overwriting in place."
-    rm -f /data/app/$PKG*.apk 2>/dev/null
+    echo "  same-signature upgrade -> preserving rollback APKs."
+    for old_apk in /data/app/$PKG*.apk; do
+      [ -f "$old_apk" ] || continue
+      [ ! -e "$old_apk.lmw-backup" ] || {
+        echo "ERROR: unresolved APK backup: $old_apk.lmw-backup" >&2; exit 1;
+      }
+      # Copy rather than move: every pre-promotion failure leaves the old path.
+      cp -p "$old_apk" "$old_apk.lmw-backup" &&
+        cmp "$old_apk" "$old_apk.lmw-backup" || {
+          echo "ERROR: APK backup failed; old APK retained" >&2; exit 1;
+        }
+    done
   else
     echo "  fresh install."
     rm -f /data/app/$PKG*.apk 2>/dev/null
   fi
   rm -f /data/dalvik-cache/*$PKG* 2>/dev/null
 
-  cp "$APK_SRC" "$DST" || { echo "ERROR: copy to /data/app failed" >&2; exit 1; }
-  chmod 644 "$DST"
-  chown system:system "$DST"
+  mv -f "$apk_stage" "$DST" || { echo "ERROR: atomic APK promotion failed; old APK retained" >&2; exit 1; }
+  # Retire other scanner slots only after a verified target and backups exist.
+  for old_apk in /data/app/$PKG*.apk; do
+    [ "$old_apk" = "$DST" ] || rm -f "$old_apk"
+  done
   echo "  APK placed at $DST"
   echo installed > "$PHASE"
   echo "  restarting to let the boot scan adopt the package..."

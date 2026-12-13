@@ -55,10 +55,16 @@ int main(void) {
     snprintf(temporary, sizeof(temporary), "%s/live.apk.lmw-new", dir);
     snprintf(incoming, sizeof(incoming), "%s/verified.apk", dir);
 
-    // QZX profile behavior: existing target + stale backup is a completed prior
-    // activation, so a new stage must commit it and establish a fresh rollback.
+    // Path presence is not activation. Preserve the known-good backup until
+    // the existing boot/PM/hash reconcile explicitly confirms adoption.
     write_text(target, "live-1176"); write_text(backup, "old-67"); write_text(incoming, "next-1177");
-    CHECK(lmw_legacy_stage(incoming) == 1, "stale backup cannot block second OTA");
+    CHECK(lmw_legacy_stage(incoming) == 0, "unadopted backup blocks second OTA");
+    CHECK(contains(target, "live-1176"), "pending target retained");
+    CHECK(contains(backup, "old-67"), "known-good rollback retained");
+    CHECK(lmw_legacy_reconcile_run(0) == RECONCILE_NONE, "scanner failure cannot commit");
+    CHECK(contains(backup, "old-67"), "scanner failure retains rollback bytes");
+    CHECK(lmw_legacy_reconcile_run(1) == RECONCILE_COMMIT_BACKUP, "confirmed adoption commits backup");
+    CHECK(lmw_legacy_stage(incoming) == 1, "second OTA allowed after verified commit");
     CHECK(contains(target, "next-1177"), "new APK is atomically promoted");
     CHECK(contains(backup, "live-1176"), "current APK remains rollback backup");
     CHECK(access(temporary, F_OK) != 0, "temporary APK is not left behind");

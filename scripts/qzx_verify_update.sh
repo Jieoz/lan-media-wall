@@ -39,6 +39,12 @@ if [ -z "$APK" ] || [ ! -f "$APK" ]; then
   exit 2
 fi
 shift || true
+# Bind observed activation to the actual local APK, not an operator assertion.
+command -v aapt >/dev/null || { echo "aapt required for target metadata" >&2; exit 2; }
+metadata="$(aapt dump badging "$APK")" || exit 2
+target_pkg="$(printf '%s\n' "$metadata" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+target_vc="$(printf '%s\n' "$metadata" | sed -n "s/^package:.* versionCode='\([0-9]*\)'.*/\1/p")"
+[ "$target_pkg" = "$PKG" ] && [[ "$target_vc" =~ ^[0-9]+$ ]] || { echo "invalid target APK metadata" >&2; exit 2; }
 
 # Resolve target serials.
 serials="$*"
@@ -60,7 +66,7 @@ pm_version_code() { # $1 serial
 
 # Seconds since boot (integer). A reset (new value < old) means a reboot happened.
 uptime_seconds() { # $1 serial
-  adb -s "$1" shell cat /proc/uptime 2>/dev/null | tr -d '\r' | awk '{printf "%d", $1}'
+  adb -s "$1" shell cat /proc/uptime 2>/dev/null | tr -d '\r' | awk '$1 ~ /^[0-9]+([.][0-9]+)?$/ {printf "%d", $1}'
 }
 
 overall=0
@@ -92,13 +98,15 @@ for s in $serials; do
   echo "  after:  versionCode=${after_vc:-<gone>} uptime=${after_up}s"
 
   ok=1
-  echo "$pm_out" | grep -q "Success" || { echo "  FAIL: pm did not report Success"; ok=0; }
-  if [ -n "$before_vc" ] && [ "$before_vc" = "$after_vc" ]; then
-    echo "  WARN: versionCode unchanged ($after_vc) — expected if you re-installed the SAME build;"
-    echo "        use a build with a HIGHER versionCode to prove activation of new code."
+  echo "$pm_out" | grep -qx "Success" || { echo "  FAIL: pm did not report Success"; ok=0; }
+  if ! [[ "$before_vc" =~ ^[0-9]+$ && "$after_vc" =~ ^[0-9]+$ ]] ||
+      [ "$after_vc" != "$target_vc" ] || [ "$before_vc" = "$after_vc" ]; then
+    echo "  INCONCLUSIVE: version evidence missing, unchanged (reinstall only), or not target=$target_vc"; ok=0
   fi
   # Uptime must not have reset (a reboot sets it back near 0 / below the prior value).
-  if [ -n "$after_up" ] && [ -n "$before_up" ] && [ "$after_up" -lt "$before_up" ]; then
+  if ! [[ "$after_up" =~ ^[0-9]+$ && "$before_up" =~ ^[0-9]+$ ]]; then
+    echo "  INCONCLUSIVE: uptime evidence missing"; ok=0
+  elif [ "$after_up" -lt "$before_up" ]; then
     echo "  FAIL: uptime went backwards ($before_up -> $after_up) — a reboot happened!"; ok=0
   else
     echo "  PASS: no reboot (uptime advanced $before_up -> $after_up)"

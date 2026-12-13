@@ -200,6 +200,27 @@ jobs:
           keyPassword=$ANDROID_KEY_PASSWORD
           EOF
 
+      - name: Run Android JVM unit tests
+        if: steps.detect.outputs.present == 'true'
+        working-directory: android_apps/player
+        shell: bash
+        run: ./gradlew --no-daemon testDebugUnitTest
+
+      - name: Validate Android actual test counts
+        if: steps.detect.outputs.present == 'true'
+        run: python3 scripts/check_test_report.py junit 'android_apps/player/app/build/test-results/testDebugUnitTest/TEST-*.xml' --output test-receipts/android-summary.json
+
+      - name: Upload Android test receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-test-receipts
+          path: |
+            android_apps/player/app/build/test-results/testDebugUnitTest/
+            test-receipts/android-summary.json
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Build API19-compatible daemon asset before APK
         if: steps.detect.outputs.present == 'true'
         shell: bash
@@ -209,20 +230,15 @@ jobs:
           test -n "$NDK_BIN"
           CC="$NDK_BIN/armv7a-linux-androideabi21-clang"
           "$CC" -Os -static -fno-PIE -Wall -Wextra -Werror -s \
-            -o scripts/lmw_root_daemon scripts/lmw_root_daemon.c
-          LLVM_READELF="$(find "$ANDROID_HOME/ndk" -name llvm-readelf -path '*/linux-x86_64/*' 2>/dev/null | sort | tail -1)"
-          test -n "$LLVM_READELF"
-          export PATH="$(dirname "$LLVM_READELF"):$PATH"
+            -o scripts/lmw_root_daemon scripts/lmw_root_daemon.c scripts/lmw_tls_alignment_anchor.S
+          LLVM_READELF="$NDK_BIN/llvm-readelf"
+          test -x "$LLVM_READELF"
+          export PATH="$NDK_BIN:$PATH"
+          bash scripts/tests/test_tls_alignment_anchor.sh "$CC" "$LLVM_READELF"
           bash scripts/check_daemon_elf.sh scripts/lmw_root_daemon
           mkdir -p android_apps/player/app/src/main/assets
           cp scripts/lmw_root_daemon android_apps/player/app/src/main/assets/lmw_root_daemon
           cmp scripts/lmw_root_daemon android_apps/player/app/src/main/assets/lmw_root_daemon
-
-      - name: Run Android JVM unit tests
-        if: steps.detect.outputs.present == 'true'
-        working-directory: android_apps/player
-        shell: bash
-        run: ./gradlew --no-daemon testDebugUnitTest
 
       - name: Build release APK
         if: steps.detect.outputs.present == 'true'
@@ -255,6 +271,7 @@ jobs:
         if: steps.detect.outputs.present == 'true'
         shell: bash
         run: |
+          set -euo pipefail
           # 1) Host unit tests for the daemon parser + security policy (gcc, x86_64).
           #    These lock the root-socket guardrails; a regression fails the build.
           gcc -DLMW_DAEMON_TEST -Wall -Wextra -Werror \
@@ -291,7 +308,7 @@ jobs:
           fi
           CC="$NDK_BIN/armv7a-linux-androideabi21-clang"
           "$CC" -Os -static -fno-PIE -Wall -Wextra -Werror -s \
-            -o scripts/lmw_root_daemon scripts/lmw_root_daemon.c
+            -o scripts/lmw_root_daemon scripts/lmw_root_daemon.c scripts/lmw_tls_alignment_anchor.S
           file scripts/lmw_root_daemon
           # 3) SHIP GATE: fail the build unless the produced armv7 binary is fully
           #    static (no PT_INTERP / DT_NEEDED) and free of API19-unsafe undefined

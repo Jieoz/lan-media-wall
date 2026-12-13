@@ -51,8 +51,17 @@ echo "== check_daemon_elf: inspecting $BIN with $READELF =="
 fail=0
 
 # ---- Check 1: fully static (no interpreter, no NEEDED libs) ----------------
-prog_headers="$("$READELF" -l "$BIN" 2>/dev/null || true)"
-dyn_section="$("$READELF" -d "$BIN" 2>/dev/null || true)"
+export LC_ALL=C
+# A parser failure is never evidence of an absent segment. Ship only ARM32
+# ET_EXEC (static, non-PIE); the host fixtures below are inspected, not executed.
+elf_header="$("$READELF" -W -h "$BIN")" || exit 1
+printf '%s\n' "$elf_header" | grep -Eq 'Class:[[:space:]]+ELF32' || exit 1
+printf '%s\n' "$elf_header" | grep -Eq 'Data:.*little endian' || exit 1
+printf '%s\n' "$elf_header" | grep -Eq 'Machine:[[:space:]]+ARM$' || exit 1
+printf '%s\n' "$elf_header" | grep -Eq 'Type:[[:space:]]+EXEC ' || exit 1
+prog_headers="$("$READELF" -W -l "$BIN")" || exit 1
+printf '%s\n' "$prog_headers" | grep -Eq '^[[:space:]]*LOAD[[:space:]]' || exit 1
+dyn_section="$("$READELF" -W -d "$BIN")" || exit 1
 
 if printf '%s' "$prog_headers" | grep -qi "INTERP"; then
   echo "FAIL[static]: binary has a PT_INTERP (dynamic executable). It will try to" >&2
@@ -84,7 +93,7 @@ fi
 DENY="signal dprintf vdprintf"
 # Undefined dynamic symbols (UND) — meaningful only for a dynamic binary; a static
 # binary's --dyn-syms is empty, so this loop simply finds nothing (still correct).
-dyn_syms="$("$READELF" --dyn-syms "$BIN" 2>/dev/null || true)"
+dyn_syms="$("$READELF" -W --dyn-syms "$BIN")" || exit 1
 und_syms="$(printf '%s\n' "$dyn_syms" | awk '$7=="UND" && $8!="" {print $8}' | sort -u)"
 
 if [ -n "$und_syms" ]; then
@@ -115,13 +124,14 @@ fi
 # future change ever reintroduces a thread-local, this gate blocks shipping one
 # whose alignment would strand the box the same way.
 #
-# Parse: in `readelf -l` the program-header table prints each entry over two lines;
-# the second line's LAST token is the segment Align. Grab the token on the line
-# AFTER the one whose first field is exactly "TLS". Hex (0x20) or decimal (32).
-tls_align="$(printf '%s\n' "$prog_headers" | awk 'f{print $NF; exit} $1=="TLS"{f=1}')"
+# -W emits one row per segment for both GNU and LLVM, including ARM ELF32.
+# Validate every TLS row (not the following segment and not merely the first).
+tls_align="$(printf '%s\n' "$prog_headers" | awk '$1=="TLS"{print $NF}')"
 if [ -z "$tls_align" ]; then
   echo "ok[tls]: no PT_TLS segment (nothing thread-local to underalign)."
 else
+  for tls_align in $tls_align; do
+  [[ "$tls_align" =~ ^(0[xX][0-9a-fA-F]+|[0-9]+)$ ]] || exit 1
   # Normalize hex (0x20) or decimal to a comparable integer.
   case "$tls_align" in
     0x*|0X*) tls_align_dec=$(( tls_align )) ;;
@@ -136,6 +146,7 @@ else
   else
     echo "ok[tls]: PT_TLS segment aligned $tls_align (>= 32, ARM-Bionic-safe)."
   fi
+  done
 fi
 
 echo "----"

@@ -76,9 +76,10 @@ jobs:
       - name: Download Flutter artifacts from verified run
         uses: actions/download-artifact@v4
         with:
+          name: lan-media-wall-controller-android-release
           run-id: ${{ steps.runs.outputs.flutter }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          path: artifacts
+          path: artifacts/lan-media-wall-controller-android-release
 
       # Download ONLY the two release artifacts the android-build run publishes,
       # by name. That run also produces an intermediate OTA-detector EXE
@@ -106,16 +107,34 @@ jobs:
       - name: Download Windows artifact from verified run
         uses: actions/download-artifact@v4
         with:
+          name: lan-media-wall-player-windows-setup
           run-id: ${{ steps.runs.outputs.windows }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          path: artifacts
+          path: artifacts/lan-media-wall-player-windows-setup
+
+      - name: Download Windows controller from verified run
+        uses: actions/download-artifact@v4
+        with:
+          name: lan-media-wall-controller-windows
+          run-id: ${{ steps.runs.outputs.windows }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifacts/lan-media-wall-controller-windows
 
       - name: Download Broker artifacts from verified run
         uses: actions/download-artifact@v4
         with:
+          name: lmw-broker
           run-id: ${{ steps.runs.outputs.broker }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          path: artifacts
+          path: artifacts/lmw-broker
+
+      - name: Download Windows Broker from verified run
+        uses: actions/download-artifact@v4
+        with:
+          name: lmw-broker.exe
+          run-id: ${{ steps.runs.outputs.broker }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifacts/lmw-broker.exe
 
       - name: Install Android command-line tools
         shell: bash

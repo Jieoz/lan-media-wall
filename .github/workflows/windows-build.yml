@@ -140,6 +140,25 @@ jobs:
           pip install -r windows_player/requirements.txt
           pip install pyinstaller
 
+      - name: Run native Windows player tests
+        working-directory: windows_player
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m pytest -q ../scripts/tests/test_windows_native_pipe.py --junitxml=../test-receipts/windows-player.xml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python ../scripts/check_test_report.py junit ../test-receipts/windows-player.xml --output ../test-receipts/windows-summary.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows test receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-test-receipts
+          path: test-receipts/
+          if-no-files-found: error
+          retention-days: 7
+
       # UPX shrinks the PyInstaller-bundled DLLs (Python runtime, deps) by a good
       # margin. Installed via the runner's bundled Chocolatey.
       - name: Install UPX
