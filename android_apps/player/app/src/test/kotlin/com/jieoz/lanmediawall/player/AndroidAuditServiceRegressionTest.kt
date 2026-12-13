@@ -4,16 +4,22 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
 import com.jieoz.lanmediawall.player.cache.*
+import com.jieoz.lanmediawall.player.media.*
 import com.jieoz.lanmediawall.player.net.*
 import com.jieoz.lanmediawall.player.sync.ClockSync
 import kotlinx.coroutines.test.*
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.lang.reflect.Proxy
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.coroutines.suspendCoroutine
+import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
 
 /** Executes existing private Service entrypoints, with only Android storage/link replaced.
  * Baseline-compatible: no source-text checks and no candidate-only symbol references. */
@@ -79,6 +85,8 @@ class AndroidAuditServiceRegressionTest {
         val context = Storage()
         val s = PlayerService()
         set(s, "scope", scope)
+        // Candidate clock injection is optional; baseline still executes its real dwell callbacks.
+        runCatching { set(s, "dwellNowMs", { scope.testScheduler.currentTime }) }
         set(s, "logDir\$delegate", lazy { File(temp.root, "logs").apply { mkdirs() } })
         val settings = Settings(context)
         set(s, "settings", settings)
@@ -89,10 +97,66 @@ class AndroidAuditServiceRegressionTest {
         set(s, "link", link)
         return Triple(s, settings, link)
     }
+    private class Backend : VideoBackend {
+        val sources = mutableListOf<String>()
+        var error: String? = null
+        override val backend = PlayerBackend.EXOPLAYER
+        override val metrics = BackendMetrics()
+        override val lastVideoDecoderName: String? = null
+        override var logSink: ((String) -> Unit)? = null
+        override var onError: ((String) -> Unit)? = null
+        override var onEnded: (() -> Unit)? = null
+        override var onFirstFrame: (() -> Unit)? = null
+        override fun init() {}
+        override fun attachSurface(view: android.view.SurfaceView) {}
+        override fun detachSurface() {}
+        override fun loadPaused(uri: String, seekMs: Long, loop: Boolean) { sources.add(uri); error = null }
+        override fun loadAndPlay(uri: String, seekMs: Long, loop: Boolean) { sources.add(uri); error = null }
+        override fun play() {}
+        override fun pause() {}
+        override fun stop() {}
+        override fun seekTo(ms: Long) {}
+        override fun setVolume(volume0to1: Float) {}
+        override fun release() {}
+        override fun snapshot() = VideoSnapshot(0, 1000, error == null, if (error == null) "ready" else "error", true, error)
+        fun fail() { error = "decode-failed"; onError?.invoke(error!!) }
+    }
+    private fun controller(backend: Backend) {
+        MainActivity::class.java.getDeclaredField("playerController").apply { isAccessible = true }
+            .set(null, PlayerController(Storage(), backend))
+    }
+    private suspend fun invokeSuspend(o: Any, name: String, vararg args: Any?): Any? = suspendCoroutine { continuation ->
+        try {
+            val result = call(o, name, *args, continuation)
+            if (result !== COROUTINE_SUSPENDED) continuation.resume(result)
+        } catch (e: Exception) { continuation.resumeWithException(e) }
+    }
     private fun music(revision: Int): MusicPlaylist = MusicPlaylist.fromJson(Json.parse("""{
         "playlist_id":"music","revision":$revision,"shuffle":true,"items":[{
         "item_id":"song","type":"audio","name":"song.mp3","url":"http://127.0.0.1:1/dead","size":4}]}"""))!!
-    private fun close(s: PlayerService) { (get(s, "downloader") as Downloader).stop() }
+    private fun close(s: PlayerService) {
+        (get(s, "downloader") as Downloader).stopAndAwait(2000)
+        MainActivity::class.java.getDeclaredField("playerController").apply { isAccessible = true }.set(null, null)
+    }
+
+    @Test fun AND04_firstMusicLoadAfterRestartUsesLocalBytes() = runTest {
+        val (s, settings, _) = fixture(this)
+        try {
+            val pl = music(7)
+            (get(s, "mediaStore") as MediaStore).storeMusicPlaylist(pl)
+            // New store/downloader, same disk; no visual playlist and a dead remote URL.
+            set(s, "musicPlaylist", (get(s, "mediaStore") as MediaStore).loadMusicPlaylist())
+            (get(s, "runtimeModeState") as PlaybackModeState).setMode(PlaybackMode.MUSIC)
+            val d = get(s, "downloader") as Downloader
+            val file = d.localPath(pl.items.single()).apply { writeBytes(byteArrayOf(1,2,3,4)) }
+            val backend = Backend()
+            controller(backend)
+            invokeSuspend(s, "resumeLast")
+            assertEquals(file.absolutePath, backend.sources.first())
+            assertEquals(emptySet<String>(), get(s, "musicFailures"))
+            settings.volume = 20
+        } finally { close(s) }
+    }
 
     @Test fun AND04_musicOnlyRestartRestoresReadyBeforeSourceSelection() = runTest {
         val (s, _, _) = fixture(this)
@@ -114,6 +178,8 @@ class AndroidAuditServiceRegressionTest {
             assertEquals(8L, (get(s, "musicPlaylist") as MusicPlaylist).revision)
             assertEquals(8L, (get(s, "mediaStore") as MediaStore).loadMusicPlaylist()!!.revision)
             assertEquals(0L, get(s, "musicPlayCount"))
+            call(s, "sendStatus", false)
+            assertEquals(8L, link.sent.last().second["music_playlist_revision"].asLongOrNull())
             call(s, "hMusicPlaylist", music(7).raw)
             assertEquals("stale_revision", link.sent.last().second["error"].asString())
         } finally { close(s) }
@@ -177,6 +243,38 @@ class AndroidAuditServiceRegressionTest {
         } finally { (get(s, "dwellTimer") as java.util.concurrent.atomic.AtomicReference<*>).get().let { (it as? kotlinx.coroutines.Job)?.cancel() }; close(s) }
     }
 
+    @Test fun AND07_syncedImageFreezesEpochAndResumesRemainingDwell() = runTest {
+        val (s, _, _) = fixture(this)
+        try {
+            val pl = Playlist.fromJson(Json.parse("""{"playlist_id":"p","sync":true,"loop_mode":"all","items":[
+                {"item_id":"a","type":"image","url":"http://127.0.0.1/a","duration_ms":1000},
+                {"item_id":"b","type":"image","url":"http://127.0.0.1/b","duration_ms":1000}]}"""))!!
+            set(s, "playlist", pl)
+            set(s, "playState", "playing")
+            val at = System.currentTimeMillis()
+            val cls = s.javaClass.declaredClasses.single { it.simpleName == "ActiveCarouselSync" }
+            val ctor = cls.declaredConstructors.single().apply { isAccessible = true }
+            val epoch = ctor.newInstance("session", "p", "", 0, "a", at)
+            set(s, "activeCarousel", epoch)
+            call(s, "armDwellSynced", pl.items[0], at)
+            runCurrent(); advanceTimeBy(400); runCurrent()
+            call(s, "hPause", jsonObj {})
+            // Only the optional clock seam is new; actual arm/pause/resume entrypoints are unchanged.
+            val remaining = runCatching { get(s, "pausedDwellMs") as Long }.getOrDefault(600L)
+            assertTrue(remaining in 500L..600L)
+            advanceTimeBy(2000); runCurrent()
+            assertEquals(0, get(s, "index"))
+            assertEquals("paused", get(s, "playState"))
+            call(s, "hResume", jsonObj {})
+            assertNotEquals(epoch, get(s, "activeCarousel"))
+            advanceTimeBy(remaining - 1); runCurrent()
+            assertEquals(0, get(s, "index"))
+            advanceTimeBy(1); runCurrent()
+            assertEquals(1, get(s, "index"))
+            call(s, "hStop", jsonObj {})
+        } finally { close(s) }
+    }
+
     @Test fun AND10_statusHasExplicitPlaybackFailureWithoutChangingV1StateEnum() = runTest {
         val (s, _, link) = fixture(this)
         try {
@@ -189,6 +287,34 @@ class AndroidAuditServiceRegressionTest {
             set(s, "playState", "playing")
             call(s, "sendStatus", false)
             assertEquals(false, link.sent.last().second["playback_error"].asBoolOrNull())
+        } finally { close(s) }
+    }
+
+    @Test fun AND10_backendErrorCallbackStatusAndWatchdogRecovery() = runTest {
+        val (s, _, link) = fixture(this)
+        val backend = Backend()
+        try {
+            controller(backend)
+            val pl = Playlist.fromJson(Json.parse("""{"playlist_id":"video","items":[
+                {"item_id":"v","type":"video","url":"http://127.0.0.1:1/unused"}]}"""))!!
+            (get(s, "mediaStore") as MediaStore).let {
+                it.storePlaylist(pl); it.setLastTask(LastTask("video", 0, 0, 50, false))
+            }
+            set(s, "playState", "playing")
+            call(s, "wireController")
+            backend.fail()
+            call(s, "sendStatus", false)
+            val failed = link.sent.last().second
+            assertEquals("error", failed["playback_state"].asString())
+            assertEquals(true, failed["playback_error"].asBoolOrNull())
+            assertTrue(failed["errors"].asArrayOrNull()!!.any { it.asString() == "player:decode-failed" })
+            val watchdog = backgroundScope.launch { invokeSuspend(s, "watchdogLoop") }
+            runCurrent(); advanceTimeBy(5000); runCurrent()
+            assertEquals(1, backend.sources.size)
+            call(s, "sendStatus", false)
+            assertEquals("playing", link.sent.last().second["playback_state"].asString())
+            assertEquals(false, link.sent.last().second["playback_error"].asBoolOrNull())
+            watchdog.cancel()
         } finally { close(s) }
     }
 }

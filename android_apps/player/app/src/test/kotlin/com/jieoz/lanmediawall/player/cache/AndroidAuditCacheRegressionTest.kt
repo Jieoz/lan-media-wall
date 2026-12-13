@@ -51,6 +51,46 @@ class AndroidAuditCacheRegressionTest {
         } finally { d.stop() }
     }
 
+    @Test fun AND01_invalidShaAndExtensionCannotBecomePaths() {
+        val d = Downloader(temp.newFolder("media"))
+        try {
+            for (bad in listOf("", "../outside", "z".repeat(64), "a".repeat(63))) {
+                assertTrue(runCatching { d.localPath(item("song", hash = bad)) }.isFailure)
+            }
+            val odd = d.localPath(item("../../song", hash = null, name = "image.x/../../outside"))
+            assertTrue(d.ownsPath(odd))
+            assertEquals("bin", odd.extension)
+            assertEquals("song.mp3", d.localPath(item("song", hash = null)).name)
+        } finally { d.stop() }
+    }
+
+    @Test fun AND01_symlinkPartCannotWriteOutsideFile() {
+        val root = temp.newFolder("media")
+        val outside = temp.newFile("outside-part").apply { writeBytes(bytes) }
+        val d = Downloader(root)
+        try {
+            val song = item("song")
+            Files.createSymbolicLink(File(d.localPath(song).path + ".part").toPath(), outside.toPath())
+            d.prefetch(listOf(song))
+            assertTrue(waitFor { d.cacheStatus()["song"]?.startsWith("error") == true })
+            assertNull(d.readyPath("song"))
+            assertArrayEquals(bytes, outside.readBytes())
+        } finally { d.stop() }
+    }
+
+    @Test fun AND03_recoveryInvalidatesLiveReadyWithoutPrune() {
+        val d = Downloader(temp.newFolder("media"))
+        try {
+            val song = item("song")
+            val target = d.localPath(song).apply { writeBytes(bytes) }
+            assertEquals(1, d.restoreReadyFromDisk(listOf(song)))
+            target.writeBytes(byteArrayOf(0))
+            assertEquals(0, d.restoreReadyFromDisk(listOf(song)))
+            assertFalse(d.isReady("song"))
+            assertNull(d.readyPath("song"))
+        } finally { d.stop() }
+    }
+
     @Test fun AND03_liveReadyCorruptionRefetchesWithoutPrune() = repairLiveReady { f ->
         f.writeBytes(bytes.copyOf().also { it[0] = 0 })
         assertTrue(f.setLastModified(System.currentTimeMillis() - 60000))
