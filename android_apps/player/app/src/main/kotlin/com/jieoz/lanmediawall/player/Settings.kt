@@ -111,10 +111,39 @@ class Settings(context: Context) {
             .putBoolean(KEY_USE_WSS, wss)
             .putBoolean(KEY_CONFIGURED, true)
             .putInt(KEY_CONFIG_REVISION, revision)
+            .putLong(KEY_TRANSPORT_REVISION, prefs.getLong(KEY_TRANSPORT_REVISION, 0L) + 1L)
         if (normalizedHost.isEmpty()) editor.remove(KEY_BROKER_HOST)
         else editor.putString(KEY_BROKER_HOST, normalizedHost)
         check(editor.commit()) { "failed to persist transport configuration" }
         revision
+    }
+
+    data class TransportSnapshot(val generation: Long, val intent: TransportSelector.Intent,
+        val host: String, val port: Int, val wss: Boolean)
+
+    fun transportSnapshot(): TransportSnapshot = synchronized(transportLock) {
+        TransportSnapshot(prefs.getLong(KEY_TRANSPORT_REVISION, 0L), transportIntent,
+            brokerHost, brokerPort, useWss)
+    }
+
+    /** Capture pre/post under the same lock; safe config edits never own this generation. */
+    fun beginTransport(intent: TransportSelector.Intent, host: String, port: Int, wss: Boolean):
+        Pair<TransportSnapshot, TransportSnapshot> = synchronized(transportLock) {
+        val previous = transportSnapshot()
+        commitTransport(intent, host, port, wss)
+        previous to transportSnapshot()
+    }
+
+    fun ownsTransport(snapshot: TransportSnapshot): Boolean = synchronized(transportLock) {
+        transportSnapshot() == snapshot
+    }
+
+    fun rollbackTransport(owner: TransportSnapshot, previous: TransportSnapshot): Boolean = synchronized(transportLock) {
+        if (!ownsTransport(owner)) false
+        else {
+            commitTransport(previous.intent, previous.host, previous.port, previous.wss)
+            true
+        }
     }
 
     var brokerPort: Int
@@ -185,9 +214,9 @@ class Settings(context: Context) {
         get() = prefs.getInt(KEY_CONFIG_REVISION, 0)
         set(value) { prefs.edit().putInt(KEY_CONFIG_REVISION, value.coerceAtLeast(0)).apply() }
 
-    fun bumpConfigRevision(): Int {
+    fun bumpConfigRevision(): Int = synchronized(transportLock) {
         configRevision += 1
-        return configRevision
+        configRevision
     }
 
     var alwaysCollectThumbnails: Boolean
@@ -297,6 +326,7 @@ class Settings(context: Context) {
         private const val KEY_GROUP_ID = "group_id"
         private const val KEY_BROKER_HOST = "broker_host"
         private const val KEY_TRANSPORT_INTENT = "transport_intent"
+        private const val KEY_TRANSPORT_REVISION = "transport_revision"
         private const val KEY_BROKER_PORT = "broker_port"
         private const val KEY_USE_WSS = "use_wss"
         private const val KEY_PSK = "psk"

@@ -192,22 +192,36 @@ class Downloader(
         cacheDir.mkdirs()
     }
 
+    /** Keep existing safe cache names; encode unsafe legacy IDs without using them as paths. */
     fun localPath(item: MediaItem): File {
         val name = item.name ?: item.itemId
-        val ext = name.substringAfterLast('.', "").let { if (it.isEmpty()) "bin" else it }
-        val stem = item.sha256 ?: item.itemId
-        return File(cacheDir, "$stem.$ext")
+        val suffix = name.substringAfterLast('.', "")
+        val ext = suffix.takeIf { it.matches(Regex("[A-Za-z0-9]{1,16}")) } ?: "bin"
+        val sha = item.sha256
+        require(sha == null || sha.matches(Regex("[A-Fa-f0-9]{64}"))) { "invalid media sha256" }
+        val stem = sha ?: item.itemId.takeIf {
+            it.matches(Regex("[A-Za-z0-9_-][A-Za-z0-9_.-]{0,159}")) && it != "." && it != ".."
+        } ?: ("id-" + MessageDigest.getInstance("SHA-256").digest(item.itemId.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) })
+        return File(cacheDir, "$stem.$ext").also { require(ownsPath(it)) { "unsafe media path" } }
+    }
+
+    // Bounded path locks: aliases share the entire validation/write/publication transaction.
+    // tryLock on the admission path keeps prefetch nonblocking while a worker owns a blob.
+    private val blobLocks = Array(64) { java.util.concurrent.locks.ReentrantLock() }
+    private fun blobLock(target: File) = blobLocks[(target.canonicalPath.hashCode() and Int.MAX_VALUE) % blobLocks.size]
+    private fun checkedPart(target: File): File = File(target.parentFile, target.name + ".part").also {
+        require(ownsPath(target) && ownsPath(it)) { "unsafe media path" }
     }
 
     fun cacheStatus(): Map<String, String> =
         entries.mapValues { it.value.statusValue() }
 
-    fun isReady(itemId: String): Boolean =
-        entries[itemId]?.state == "ready"
+    fun isReady(itemId: String): Boolean = readyPath(itemId) != null
 
     fun readyPath(itemId: String): File? {
         val e = entries[itemId]
-        return if (e?.state == "ready") e.path else null
+        return if (e?.state == "ready") e.path?.takeIf { ownsPath(it) && it.isFile } else null
     }
 
     /**
@@ -220,7 +234,7 @@ class Downloader(
         val out = LinkedHashMap<String, File>()
         for ((id, e) in entries) {
             val p = e.path
-            if (e.state == "ready" && p != null) out[id] = p
+            if (e.state == "ready" && p != null && ownsPath(p) && p.isFile) out[id] = p
         }
         return out
     }
@@ -290,18 +304,24 @@ class Downloader(
      * 早已失效的 `item.url`(黑屏根因)。
      *
      * 纯**读**操作:只 stat 文件、写内存索引,不碰磁盘内容(不违反假闪存防过度写红线)。
-     * 已是 ready 的 item 跳过;已在下载中的 item 不动。返回本次新登记的条数。
+     * 活 ready 重新核对文件身份;已在下载中的 item 不动。返回本次新登记的条数。
      */
     fun restoreReadyFromDisk(items: List<MediaItem>): Int {
         var restored = 0
         for (item in items) {
             val itemId = item.itemId
-            // 已 ready 或正在处理 → 别覆盖内存里的活状态。
-            val cur = entries[itemId]
-            if (cur != null && cur.state in setOf("ready", "downloading", "verifying")) continue
             if (inFlight.containsKey(itemId)) continue
-            val target = localPath(item)
-            val part = File(target.parentFile, target.name + ".part")
+            val target = runCatching { localPath(item) }.getOrNull() ?: continue
+            val lock = blobLock(target)
+            if (!lock.tryLock()) continue
+            try {
+            val observed = entries[itemId]
+            val part = runCatching { checkedPart(target) }.getOrNull() ?: continue
+            synchronized(this) {
+                if (!inFlight.containsKey(itemId) && entries[itemId] === observed && observed?.state == "ready") {
+                    entries.remove(itemId, observed)
+                }
+            }
             // 完整文件必须存在、无对应 .part、且大小匹配(有 size 时)才算 ready。
             if (!target.exists() || part.exists()) continue
             val size = item.size
@@ -312,7 +332,7 @@ class Downloader(
             // B2 根因修复:重启恢复捷径过去只比 size 就标 ready,一个被截断/损坏但
             // 长度恰好相符(或 item 未带 size)的文件会被当作可播 —— ExoPlayer 拿到坏
             // 码流吐 OMX_ErrorStreamCorrupt → 黑屏。带 sha256 的 item 恢复前必须校验;
-            // 不符则删文件回退完整下载,绝不标 ready。size-only 的旧行为仅在 item 没有
+            // 不符则失效索引回退完整下载,绝不标 ready。size-only 的旧行为仅在 item 没有
             // sha256(无法校验)时保留,并显式记 unverified 供诊断。
             val expectedSha = item.sha256
             if (!expectedSha.isNullOrEmpty()) {
@@ -324,18 +344,16 @@ class Downloader(
                     continue
                 }
                 if (!ok) {
-                    log("restore reject=$itemId reason=sha256-mismatch → delete+refetch")
-                    target.delete() // corrupt on disk; force a clean re-download
+                    log("restore reject=$itemId reason=sha256-mismatch → invalidate+refetch")
+                    // Recovery is read-only; worker replaces invalid bytes under the blob lock.
                     continue
                 }
                 log("restore ok=$itemId source=disk sha256=verified size=${target.length()}")
             } else {
                 log("restore ok=$itemId source=disk sha256=UNVERIFIED(item has no sha) size=${target.length()}")
             }
-            entries[itemId] = CacheEntry(itemId).apply {
-                state = "ready"; progress = 100; path = target
-            }
-            restored++
+            if (markReadyIfStillIdle(itemId, target)) restored++
+            } finally { lock.unlock() }
         }
         if (restored > 0) notifyChange()
         return restored
@@ -352,7 +370,7 @@ class Downloader(
         //     不缓存也不会因灌爆假容量把盒子写坏)。
         // Protect what the incoming batch will reference so we don't evict a file
         // we're about to (re)use.
-        enforceQuota(extraProtected = items.map { localPath(it).absolutePath })
+        enforceQuota(extraProtected = items.mapNotNull { runCatching { localPath(it).absolutePath }.getOrNull() })
         if (!probeWritable()) {
             Log.w(TAG, "prefetch skipped: write-probe failed (real flash full?) — " +
                 "reclaim ran, not writing new media to a fake-capacity volume")
@@ -363,7 +381,7 @@ class Downloader(
 
     /** Current/prepare misses use the foreground lane and promote queued work. */
     fun prefetchForeground(item: MediaItem) {
-        enforceQuota(extraProtected = listOf(localPath(item).absolutePath))
+        enforceQuota(extraProtected = listOfNotNull(runCatching { localPath(item).absolutePath }.getOrNull()))
         if (probeWritable()) ensureEntryAndStart(item, DownloadPriority.FOREGROUND)
     }
 
@@ -380,6 +398,7 @@ class Downloader(
         if (quotaMaxBytes <= 0L) return true // unlimited: operator opted out
         val probe = File(cacheDir, ".lmw_write_probe")
         return try {
+            require(ownsPath(probe)) { "unsafe write-probe path" }
             val payload = ByteArray(PROBE_BYTES) { (it and 0x7f).toByte() }
             java.io.FileOutputStream(probe).use { fos ->
                 fos.write(payload)
@@ -394,7 +413,7 @@ class Downloader(
             Log.w(TAG, "write-probe failed: ${e.javaClass.simpleName}")
             false
         } finally {
-            try { probe.delete() } catch (_: Exception) {}
+            try { if (ownsPath(probe)) probe.delete() } catch (_: Exception) {}
         }
     }
 
@@ -409,7 +428,7 @@ class Downloader(
     @Synchronized
     fun reclaimOrphans(referencedPaths: Set<String>): Int {
         val protectedNow = HashSet(protectedPaths)
-        val onDisk = cacheDir.listFiles()?.filter { it.isFile } ?: return 0
+        val onDisk = cacheDir.listFiles()?.filter { ownsPath(it) && it.isFile } ?: return 0
         val files = onDisk.map { f ->
             val abs = f.absolutePath
             val isPart = f.name.endsWith(".part")
@@ -429,7 +448,7 @@ class Downloader(
         for (path in orphans) {
             val f = File(path)
             val len = f.length()
-            if (f.delete()) {
+            if (ownsPath(f) && f.delete()) {
                 deleted++
                 freed += len
                 val it = entries.entries.iterator()
@@ -458,7 +477,7 @@ class Downloader(
 
     /** Mark a file as just-used so LRU eviction keeps it (updates mtime). */
     fun touch(path: File) {
-        try { if (path.exists()) path.setLastModified(System.currentTimeMillis()) }
+        try { if (ownsPath(path) && path.exists()) path.setLastModified(System.currentTimeMillis()) }
         catch (_: Exception) {}
     }
 
@@ -476,7 +495,7 @@ class Downloader(
         val protectedNow = HashSet(protectedPaths).apply { addAll(extraProtected) }
         val readyPaths = entries.values.mapNotNull { it.path?.absolutePath }.toHashSet()
 
-        val onDisk = cacheDir.listFiles()?.filter { it.isFile } ?: return
+        val onDisk = cacheDir.listFiles()?.filter { ownsPath(it) && it.isFile } ?: return
         val currentBytes = onDisk.sumOf { it.length() }
         val usable = try { cacheDir.usableSpace } catch (_: Exception) { Long.MAX_VALUE }
         val quota = CacheEviction.effectiveQuota(
@@ -503,7 +522,7 @@ class Downloader(
         var deleted = 0
         for (path in plan.evict) {
             val f = File(path)
-            if (f.delete()) {
+            if (ownsPath(f) && f.delete()) {
                 deleted++
                 // drop any cache entry pointing at the deleted file so a later
                 // prepare re-fetches it instead of trusting a dead path.
@@ -526,7 +545,11 @@ class Downloader(
 
     private fun ensureEntryAndStart(item: MediaItem, priority: DownloadPriority) {
         val itemId = item.itemId
-        val target = localPath(item)
+        val target = runCatching { localPath(item) }.getOrElse {
+            entries[itemId] = CacheEntry(itemId).apply { state = "error"; error = "unsafe-path" }
+            return
+        }
+        val observed = entries[itemId]
 
         // §6.5 已在磁盘上的命中判定**放在锁外**。这里过去是在 synchronized(this) 里对整个
         // 文件算 sha256:保存一次 96 首的列表 = 96 次全文件读,压在接收线程上,并且把
@@ -545,7 +568,10 @@ class Downloader(
         }
         if (alreadyBusy) return
 
-        if (target.exists() && quickOk(target, item)) {
+        val admissionLock = blobLock(target)
+        if (admissionLock.tryLock()) try {
+        checkedPart(target)
+        if (target.isFile && quickOk(target, item)) {
             val expectedSha = item.sha256
             if (expectedSha.isNullOrEmpty()) {
                 if (markReadyIfStillIdle(itemId, target)) return
@@ -553,14 +579,22 @@ class Downloader(
                 when (sha256Verified(target, expectedSha)) {
                     true -> if (markReadyIfStillIdle(itemId, target)) return
                     false -> {
-                        log("prefetch reject=$itemId reason=sha256-mismatch → delete+refetch")
-                        target.delete()
+                        log("prefetch reject=$itemId reason=sha256-mismatch → invalidate+refetch")
+                        // Worker replaces invalid bytes under the blob lock.
                     }
                     null -> { /* 读不到/算不出 → 当未缓存,走正常下载 */ }
                 }
             }
         }
 
+        } catch (_: IllegalArgumentException) {
+            synchronized(this) {
+                if (!inFlight.containsKey(itemId) && entries[itemId] === observed) {
+                    entries[itemId] = CacheEntry(itemId).apply { state = "error"; error = "unsafe-path" }
+                }
+            }
+            return
+        } finally { admissionLock.unlock() }
         var token = 0L
         synchronized(this) {
             if (stopped) {
@@ -569,7 +603,8 @@ class Downloader(
             }
             // 锁外校验期间可能已有别的路径接手了这一项,重新确认后再登记。
             val existing = entries[itemId]
-            if (existing != null && existing.state in setOf("ready", "downloading", "verifying", "retrying")) return
+            if (existing !== observed && existing?.state == "ready") return
+            if (existing != null && existing.state in setOf("downloading", "verifying", "retrying")) return
             if (inFlight.containsKey(itemId)) { pool.submit(itemId, priority) { }; return }
             token = generation.incrementAndGet()
             entries[itemId] = CacheEntry(itemId).apply { path = target }
@@ -686,9 +721,22 @@ class Downloader(
 
     private fun worker(item: MediaItem, token: Long) {
         val itemId = item.itemId
-        val target = localPath(item)
-        val part = File(target.parentFile, target.name + ".part")
+        val target = try { localPath(item) } catch (_: Exception) {
+            failIfCurrent(itemId, token, "unsafe-path")
+            synchronized(this) { if (inFlight[itemId] == token) inFlight.remove(itemId) }
+            return
+        }
+        val lock = blobLock(target)
+        lock.lock()
         try {
+            val part = checkedPart(target)
+            if (stopped || inFlight[itemId] != token) return
+            // A preceding alias may already have published the same physical blob.
+            if (target.isFile && quickOk(target, item) &&
+                (item.sha256 == null || sha256Verified(target, item.sha256) == true)) {
+                setIfCurrent(itemId, token, state = "ready", progress = 100, path = target)
+                return
+            }
             var attempt = 0
             while (!stopped) {
                 var existing = if (part.exists()) part.length() else 0L
@@ -729,6 +777,7 @@ class Downloader(
                             var downloaded = existing
                             setIfCurrent(itemId, token, state = "downloading", progress = RangeMath.percent(downloaded, total))
                             val body = resp.body() ?: run { failIfCurrent(itemId, token, "no-body"); return }
+                            checkedPart(target)
                             java.io.FileOutputStream(part, existing > 0).use { fos ->
                                 val src = body.byteStream()
                                 val buf = ByteArray(chunkSize)
@@ -810,6 +859,7 @@ class Downloader(
             }
             synchronized(this) {
                 if (inFlight[itemId] != token || stopped) return
+                checkedPart(target)
                 if (!part.renameTo(target)) {
                     part.copyTo(target, overwrite = true)
                     part.delete()
@@ -827,6 +877,7 @@ class Downloader(
         } finally {
             if (stopped) cancelToken(itemId, token, "stopped")
             else synchronized(this) { if (inFlight[itemId] == token) inFlight.remove(itemId) }
+            lock.unlock()
         }
     }
 

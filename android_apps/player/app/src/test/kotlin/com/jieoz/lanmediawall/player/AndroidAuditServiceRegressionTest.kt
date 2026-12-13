@@ -221,6 +221,39 @@ class AndroidAuditServiceRegressionTest {
         } finally { close(s) }
     }
 
+    @Test fun AND06_transportSnapshotOwnerIgnoresSafeRevisionsButRejectsSuccessor() = runTest {
+        val (s, settings, _) = fixture(this)
+        try {
+            settings.commitTransport(TransportSelector.Intent.BROKER, "old.invalid", 8770, false)
+            val (previous, applied) = settings.beginTransport(TransportSelector.Intent.BROKER, "bad.invalid", 8771, true)
+            settings.deviceName = "safe-name"; settings.volume = 17; settings.bumpConfigRevision()
+            assertTrue(settings.ownsTransport(applied))
+            assertTrue(settings.rollbackTransport(applied, previous))
+            assertEquals("old.invalid", settings.brokerHost)
+            assertEquals("safe-name", settings.deviceName)
+            assertEquals(17, settings.volume)
+            val (prior, owner) = settings.beginTransport(TransportSelector.Intent.BROKER, "bad.invalid", 8771, false)
+            settings.beginTransport(TransportSelector.Intent.BROKER, "next.invalid", 8772, true)
+            assertFalse(settings.rollbackTransport(owner, prior))
+            assertEquals("next.invalid", settings.brokerHost)
+        } finally { close(s) }
+    }
+
+    @Test fun AND08_serviceDestroyCancelsAllOwnedUpdatersBeforeStaging() = runTest {
+        val (s, _, _) = fixture(this)
+        val u = com.jieoz.lanmediawall.player.update.AppUpdater(temp.newFolder("update"))
+        @Suppress("UNCHECKED_CAST")
+        val owners = get(s, "activeUpdaters") as MutableSet<com.jieoz.lanmediawall.player.update.AppUpdater>
+        owners.add(u)
+        // onDestroy cancels its scope; use a separate Service-owned scope, not runTest itself.
+        set(s, "scope", kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default))
+        try {
+            s.onDestroy()
+            val r = u.downloadVerifyInstall("com.jieoz.lanmediawall.player", "http://127.0.0.1:1/unused", "a".repeat(64))
+            assertEquals("update-cancelled", (r as com.jieoz.lanmediawall.player.update.AppUpdater.Result.Failed).reason)
+        } finally { close(s) }
+    }
+
     @Test fun AND07_pausedImageKeepsRemainingDwellOnResume() = runTest {
         val (s, _, _) = fixture(this)
         try {

@@ -64,7 +64,9 @@ class MediaStore(context: Context) {
 
     // Music has an independent slot and is never added to visual recency/history.
     fun storeMusicPlaylist(playlist: MusicPlaylist) {
-        prefs.edit().putString(KEY_MUSIC_PLAYLIST, CanonicalJson.encode(playlist.raw)).apply()
+        check(prefs.edit().putString(KEY_MUSIC_PLAYLIST, CanonicalJson.encode(playlist.raw)).commit()) {
+            "failed to persist music playlist"
+        }
     }
 
     fun loadMusicPlaylist(): MusicPlaylist? {

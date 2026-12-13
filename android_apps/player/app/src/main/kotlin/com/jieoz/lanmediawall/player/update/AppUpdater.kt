@@ -20,7 +20,15 @@ class AppUpdater(
     private val cacheDir: File,
     private val daemonAssetProvider: (() -> java.io.InputStream)? = null,
     timeoutSeconds: Long = 60,
+    private val probeDaemon: () -> RootInstaller.Probe = { RootInstaller.probe(force = true) },
+    private val installApk: (String, File, (String) -> Unit) -> RootInstaller.InstallResult = { pkg, apk, log ->
+        RootInstaller.install(pkg, apk, log)
+    },
 ) {
+    private val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var activeCall: okhttp3.Call? = null
+    fun cancel() { cancelled.set(true); activeCall?.cancel() }
+    private fun checkActive() { check(!cancelled.get()) { "update-cancelled" } }
     private val client = OkHttpClient.Builder()
         .callTimeout(0, TimeUnit.SECONDS)
         .connectTimeout(timeoutSeconds, TimeUnit.SECONDS)
@@ -66,7 +74,37 @@ class AppUpdater(
         targetVersionCode: Int? = null,
         installedVersionCode: (() -> Int?)? = null,
     ): Result {
-        val daemonReady = reconcileDaemon(log)
+        // Process-wide, not per AppUpdater/Service instance. Includes startup daemon
+        // reconciliation, fixed-path publication, daemon read and unknown-result readback.
+        if (transactionLock.isHeldByCurrentThread || !transactionLock.tryLock()) return Result.Failed("update-in-progress")
+        val identity = "$packageName|$targetVersionCode|${expectedSha256.lowercase()}"
+        try {
+            checkActive()
+            settledIdentity?.let { prior ->
+                return if (prior == identity) settledResult ?: Result.Failed("update-result-unknown")
+                    else Result.Failed("update-awaiting-activation")
+            }
+            return downloadVerifyInstallOwned(packageName, url, expectedSha256, log,
+                targetVersionCode, installedVersionCode).also { result ->
+                if (settledIdentity == identity) {
+                    // Daemon may still be reading the canonical file after a timeout.
+                    // Do not let another request replace it until this process is replaced.
+                    settledIdentity = identity
+                    settledResult = result
+                }
+            }
+        } catch (e: Exception) {
+            return Result.Failed(if (cancelled.get()) "update-cancelled" else e.javaClass.simpleName)
+        } finally { activeCall = null; transactionLock.unlock() }
+    }
+
+    private fun downloadVerifyInstallOwned(
+        packageName: String, url: String, expectedSha256: String, log: (String) -> Unit,
+        targetVersionCode: Int?, installedVersionCode: (() -> Int?)?,
+    ): Result {
+        require(packageName == "com.jieoz.lanmediawall.player")
+        require(expectedSha256.matches(Regex("[A-Fa-f0-9]{64}")))
+        val daemonReady = reconcileDaemonOwned(log)
         if (daemonReady is Result.Failed) return daemonReady
         val dir = File(cacheDir, "update").apply { mkdirs() }
         try {
@@ -74,7 +112,8 @@ class AppUpdater(
             // root BEFORE spending bandwidth on the APK. A dead root bridge fails
             // here at daemon_probe instead of downloading megabytes just to die at
             // the pm_install hand-off.
-            val probe = RootInstaller.probe(force = true)
+            checkActive()
+            val probe = probeDaemon()
             if (!probe.ready) {
                 stage(log, "daemon_probe", "ready=false detail=${probe.detail}")
                 return Result.Failed("daemon-not-ready:${probe.detail}")
@@ -83,14 +122,20 @@ class AppUpdater(
 
             // ONE fixed canonical filename — the daemon only ever installs this exact path.
             val apk = File(dir, "$packageName-update.apk")
-            val part = File(dir, "$packageName-update.apk.part")
+            // A retry may resume only its own verified content identity, never
+            // bytes left by a different version/SHA request.
+            val part = File(dir, "$packageName-${targetVersionCode ?: 0}-${expectedSha256.lowercase()}.apk.part")
             var existing = if (part.exists()) part.length() else 0L
             val builder = Request.Builder().url(url).get()
             if (existing > 0) builder.header("Range", "bytes=$existing-")
             stage(log, "download", "start url=$url resume_from=$existing")
             log("update_download_start url=$url resume_from=$existing")
 
-            client.newCall(builder.build()).execute().use { resp ->
+            checkActive()
+            val call = client.newCall(builder.build())
+            activeCall = call
+            if (cancelled.get()) call.cancel()
+            call.execute().use { resp ->
                 val code = resp.code()
                 if (code != 200 && code != 206) {
                     stage(log, "download", "fail http=$code")
@@ -108,6 +153,7 @@ class AppUpdater(
                     val src = body.byteStream()
                     val buf = ByteArray(256 * 1024)
                     while (true) {
+                        checkActive()
                         val n = src.read(buf)
                         if (n < 0) break
                         if (n > 0) fos.write(buf, 0, n)
@@ -127,6 +173,7 @@ class AppUpdater(
             }
             stage(log, "sha256", "ok sha256=$actual")
             log("update_verify_ok sha256=$actual")
+            checkActive()
             if (!part.renameTo(apk)) {
                 part.copyTo(apk, overwrite = true); part.delete()
             }
@@ -137,7 +184,14 @@ class AppUpdater(
             // fallback — on the target su denies the app UID and setuid is a
             // no-op under no_new_privs, so the daemon is the only path that works.
             stage(log, "pm_install", "daemon_send path=${apk.absolutePath}")
-            val installed = RootInstaller.install(packageName, apk, log)
+            checkActive()
+            // Bind the install-side read to the verified bytes without changing
+            // daemon v1 protocol. Lock stays held through daemon read/readback.
+            if (!sha256File(apk).equals(expectedSha256, ignoreCase = true)) return Result.Failed("sha256-mismatch")
+            settledIdentity = "$packageName|$targetVersionCode|${expectedSha256.lowercase()}"
+            settledResult = Result.Failed("update-result-unknown")
+            val installed = installApk(packageName, apk, log)
+            if (installed.state == RootDaemonProtocol.InstallState.FAILED) settledIdentity = null
             return when (installed.state) {
                 RootDaemonProtocol.InstallState.PM_SUCCESS -> {
                     stage(log, "restart_app", "pm_success detail=${installed.detail}")
@@ -162,7 +216,7 @@ class AppUpdater(
             Log.e(TAG, "update failed: ${e.javaClass.simpleName}")
             stage(log, "exception", "${e.javaClass.simpleName}: ${e.message ?: ""}")
             log("update_exception ${e.javaClass.simpleName}: ${e.message ?: ""}")
-            return Result.Failed(e.javaClass.simpleName)
+            return Result.Failed(if (cancelled.get()) "update-cancelled" else e.javaClass.simpleName)
         }
     }
 
@@ -223,6 +277,15 @@ class AppUpdater(
     }
 
     fun reconcileDaemon(log: (String) -> Unit = {}): Result? {
+        if (transactionLock.isHeldByCurrentThread || !transactionLock.tryLock()) return Result.Failed("update-in-progress")
+        try {
+            checkActive()
+            if (settledIdentity != null) return Result.Failed("update-awaiting-activation")
+            return reconcileDaemonOwned(log)
+        } finally { transactionLock.unlock() }
+    }
+
+    private fun reconcileDaemonOwned(log: (String) -> Unit): Result? {
         val provider = daemonAssetProvider ?: return null
         val dir = File(cacheDir, "update").apply { mkdirs() }
         val candidate = File(RootInstaller.canonicalDaemonCandidatePath)
@@ -231,7 +294,9 @@ class AppUpdater(
             if (parent == null || parent.canonicalFile != dir.canonicalFile) {
                 Result.Failed("daemon-update-invalid-candidate-path")
             } else {
+                checkActive()
                 provider().use { input -> candidate.outputStream().use { input.copyTo(it) } }
+                checkActive()
                 if (!prepareDaemonCandidate(candidate)) {
                     candidate.delete()
                     Result.Failed("daemon-candidate-not-executable")
@@ -265,6 +330,9 @@ class AppUpdater(
     }
 
     companion object {
+        private val transactionLock = java.util.concurrent.locks.ReentrantLock()
+        @Volatile private var settledIdentity: String? = null
+        @Volatile private var settledResult: Result? = null
         private const val TAG = "lmw.AppUpdater"
         const val DAEMON_ASSET_ENTRY = "lmw_root_daemon"
 

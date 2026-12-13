@@ -26,6 +26,9 @@ data class MediaItem(
         fun fromJson(node: Json): MediaItem? {
             val itemId = node["item_id"].asString() ?: return null
             val url = node["url"].asString() ?: return null
+            if (itemId.isBlank()) return null
+            val sha = node["sha256"].asString()
+            if (sha != null && !sha.matches(Regex("[A-Fa-f0-9]{64}"))) return null
             return MediaItem(
                 itemId = itemId,
                 type = node["type"].asString() ?: "video",

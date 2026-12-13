@@ -85,6 +85,7 @@ class BrokerClient(
     @Volatile private var connected = false
     private val stopped = AtomicBoolean(false)
     private var firstConnect = true
+    @Volatile private var bootstrapStartedNs = System.nanoTime()
 
     // pending time_sync round-trips: t1 -> t1 (correlate by t1; broker echoes it)
     private val pendingSync = ConcurrentHashMap<Long, Long>()
@@ -114,6 +115,9 @@ class BrokerClient(
             connected = true
             backoffS = 1.0
             clock.reset() // §1: re-handshake on reconnect
+            firstConnect = true
+            bootstrapStartedNs = System.nanoTime()
+            pendingSync.clear()
             try { onConnect() } catch (_: Exception) {}
             startSyncLoop()
         }
@@ -203,19 +207,24 @@ class BrokerClient(
         if (!connected) return
         val t1 = Envelope.nowMs()
         val payload = jsonObj { put("t1", t1) }
+        pendingSync[t1] = t1 // publish correlation before a very fast ACK can arrive
         val mid = send("time_sync", payload)
         if (mid != null) {
-            pendingSync[t1] = t1
             if (pendingSync.size > 64) {
                 val it = pendingSync.keys.iterator()
                 if (it.hasNext()) { it.next(); it.remove() }
             }
-        }
+        } else pendingSync.remove(t1)
     }
 
     private fun handleText(raw: String) {
         val result = Envelope.verify(
-            psk, raw, replay = replay, firstConnect = firstConnect,
+            psk, raw, replay = replay,
+            // Only broker bootstrap frames get the bounded wide window. Commands
+            // never inherit it; after a correlated sample all frames use master time.
+            firstConnect = firstConnect && !clock.synced && System.nanoTime() - bootstrapStartedNs < TimeUnit.SECONDS.toNanos(120) &&
+                Envelope.peekTypeFrom(raw)?.let { it.second == "broker" && it.first in setOf("welcome", "time_sync_ack") } == true,
+            now = clock.masterNow(),
             authMode = authMode, keyMode = keyMode,
             verifyKeyFor = ::verifyKeyFor,
         )
@@ -223,6 +232,7 @@ class BrokerClient(
         val parsed = result.parsed
         // time_sync_ack handled internally to keep the clock authoritative
         if (parsed.type == "time_sync_ack") {
+            if (parsed.from != "broker") return
             onTimeSyncAck(parsed.payloadObj)
             return
         }
@@ -251,8 +261,10 @@ class BrokerClient(
         // [v1.1] prefer req_msg_id correlation if present; else correlate by t1
         // (our recorded send time defends against a tampered echo). The broker
         // currently echoes t1 only, so t1 is the practical key.
-        pendingSync.remove(t1)?.let { t1 = it }
+        t1 = pendingSync.remove(t1) ?: return // no unsolicited samples, including bootstrap
+        if (t4 - t1 !in 0L..30_000L) return
         clock.addSample(t1, t2, t3, t4)
+        if (clock.synced) firstConnect = false
     }
 
     override fun stop() {

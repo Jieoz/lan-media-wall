@@ -38,10 +38,23 @@ class AndroidAuditBrokerRegressionTest {
                     }
                     pending[t1] = t1
                     val ack = jsonObj { put("t1", t1); put("t2", t1 + offset); put("t3", t1 + offset) }
+                    // HMAC remains mandatory in REQUIRED mode even during bounded bootstrap.
+                    call(client, "handleText", Envelope.toWire(Envelope.build("wrong-test-key", "time_sync_ack", "broker", "player:test", ack,
+                        msgId = "bad-signature-$round-$offset", ts = t1 + offset)))
+                    assertFalse(clock.synced)
+                    // Valid signature without a pending request cannot establish clock authority.
+                    val unsolicited = jsonObj { put("t1", t1 - 10); put("t2", t1 + offset); put("t3", t1 + offset) }
+                    call(client, "handleText", Envelope.toWire(Envelope.build(psk, "time_sync_ack", "broker", "player:test", unsolicited,
+                        msgId = "unsolicited-$round-$offset", ts = t1 + offset)))
+                    assertFalse(clock.synced)
                     call(client, "handleText", Envelope.toWire(Envelope.build(psk, "time_sync_ack", "broker", "player:test", ack,
                         msgId = "ack-$round-$offset", ts = t1 + offset)))
                     assertTrue("reconnect must learn offset $offset", clock.synced)
                     val master = clock.masterNow()
+                    call(client, "handleText", Envelope.toWire(Envelope.build(psk, "pause", "broker", "player:test", jsonObj {},
+                        msgId = "pause-$round-$offset", ts = master)))
+                    assertEquals(round + 1, received.count { it == "pause" })
+                    // Replay cache still rejects identical frames after offset learning.
                     call(client, "handleText", Envelope.toWire(Envelope.build(psk, "pause", "broker", "player:test", jsonObj {},
                         msgId = "pause-$round-$offset", ts = master)))
                     assertEquals(round + 1, received.count { it == "pause" })
