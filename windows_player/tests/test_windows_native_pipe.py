@@ -103,6 +103,10 @@ def test_bundled_mpv_prime_seek_play_stop(tmp_path):
     probe('minimal',['--no-config','--idle=yes',ipc])
     probe('short',[*original[:-1],'--input-ipc-server='+pipe.split('\\')[-1]])
     probe('player-null',mpv_launch_args(pipe,extra=['--vo=null','--ao=null','--force-window=no']))
+    modern = [a for a in mpv_launch_args(pipe) if not a.startswith('--background=')]
+    modern.extend(['--background=color', '--background-color=#000000'])
+    probe('updated',modern)
+    probe('updated-null',modern+['--vo=null','--ao=null','--force-window=no'])
     proc = subprocess.Popen([str(exe),*original],cwd=tmp_path, stdin=subprocess.DEVNULL)
     try:
         ctl.connect()

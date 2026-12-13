@@ -140,12 +140,44 @@ jobs:
           pip install -r windows_player/requirements.txt
           pip install pyinstaller
 
+      - name: Identify missing runtime DLLs on the Windows build image
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path mpv_runtime/mpv.exe).Path
+          Get-FileHash $exe
+          $inspect = @'
+          import ctypes, os, sys, pefile
+          from pathlib import Path
+          path=Path(sys.argv[1])
+          print('files', [f.name for f in path.parent.glob('*.dll')])
+          binary=pefile.PE(str(path), fast_load=True)
+          binary.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_IMPORT']])
+          for item in binary.DIRECTORY_ENTRY_IMPORT:
+              name=item.dll.decode('ascii')
+              if name.lower().startswith(('api-ms-','ext-ms-')):continue
+              try:ctypes.WinDLL(name)
+              except OSError as ex:print('missing runtime dependency',name,ex.winerror)
+          '@
+          python -c $inspect $exe
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          $before = Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru
+          Write-Host "Before feature mpv exit $($before.ExitCode)"
+          $feature = Get-WindowsFeature Server-Media-Foundation
+          Write-Host "Media Foundation installed: $($feature.Installed)"
+          if (-not $feature.Installed) {
+            Install-WindowsFeature -Name Server-Media-Foundation
+            python -c $inspect $exe
+          }
+          $after = Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru
+          Write-Host "After feature mpv exit $($after.ExitCode)"
+
       - name: Run native Windows player tests
         working-directory: windows_player
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          python -m pytest -q tests --junitxml=../test-receipts/windows-player.xml
+          python -m pytest -q --show-capture=all -rP tests --junitxml=../test-receipts/windows-player.xml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python ../scripts/check_test_report.py junit ../test-receipts/windows-player.xml --expected-ids ../scripts/tests/expected-ids/windows.ids --output ../test-receipts/windows-summary.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
