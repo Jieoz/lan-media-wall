@@ -340,6 +340,7 @@ class WallState extends ChangeNotifier {
     _p2p.onPeerIdentified = _onPeerIdentified;
     _p2p.onConfigPatchResult = _onConfigPatchResult;
     _broker.onConfigPatchResult = _onConfigPatchResult;
+    _broker.onState = _onConn;
     _discovery.onDevices = _onDiscovered;
     _bindSnapshotCallbacks();
   }
@@ -696,8 +697,12 @@ class WallState extends ChangeNotifier {
     bool? newAllowInsecureMediaToken,
     String? newControllerId,
     ConnectionMode? connectionMode,
+    bool forceReconnect = false,
   }) async {
     final prefs = await SharedPreferences.getInstance();
+    final identityChanged = (newPsk != null && newPsk != psk) ||
+        (newControllerId != null && newControllerId.trim().isNotEmpty &&
+            newControllerId.trim() != controllerId);
     final nextMediaEndpoint = newMediaEndpoint?.trim() ?? mediaEndpoint;
     MediaUpload.brokerMediaUri(brokerHost: 'validation.invalid', path: '/',
         mediaEndpoint: nextMediaEndpoint);
@@ -742,8 +747,12 @@ class WallState extends ChangeNotifier {
       _p2p.controllerId = controllerId;
       await prefs.setString(_Keys.controllerId, controllerId);
     }
-    notifyListeners();
-    _evaluateTopology();
+    if (_disposed) return;
+    if (forceReconnect || identityChanged) {
+      reconnect();
+    } else {
+      _evaluateTopology();
+    }
   }
 
   /// 选择拓扑并接入（§14.5 零配置默认）：
@@ -776,25 +785,24 @@ class WallState extends ChangeNotifier {
   }
 
   void _enterBroker(String host, int port, bool secure) {
-    if (_topology == Topology.p2p || _brokerTarget != '$host:$port:$secure') {
-      _resetSnapshotOwnership();
-    }
-    if (_topology == Topology.p2p) {
-      _p2p.setPeers(const []); // 退出 p2p，断开直连
-      _p2pPeers = 0;
-    }
+    final wasP2p = isP2p;
     final target = '$host:$port:$secure';
-    // welcome 未到前，dedicated 是合理默认；cohosted 对端侧透明，无法区分。
-    final wasP2p = _topology == Topology.p2p;
-    _topology = Topology.dedicated;
-    // 同一目标且已在连接/已连，避免重复 connect 触发退避重置。
-    if (target == _brokerTarget && !wasP2p && _broker.wantsConnection) {
+    if (!wasP2p && target == _brokerTarget && _broker.wantsConnection) {
       notifyListeners();
       return;
     }
+    // Switch ownership before dropping peers: setPeers publishes their offline wall.
+    _topology = Topology.dedicated;
+    _resetSnapshotOwnership();
+    if (wasP2p) {
+      _p2p.setPeers(const []); // 退出 p2p，断开直连
+      _p2pPeers = 0;
+    }
     _brokerTarget = target;
-    notifyListeners();
+    _codec.authMode = _authMode = psk.isEmpty ? AuthMode.open : AuthMode.required;
+    if (psk.isEmpty) _codec.keyMode = _keyMode = KeyMode.global;
     _broker.connect(host: host, port: port, secure: secure);
+    notifyListeners();
   }
 
   void _enterP2p() {
@@ -863,13 +871,13 @@ class WallState extends ChangeNotifier {
 
   void reconnect() {
     if (isP2p) {
+      _resetSnapshotOwnership();
       _p2p.setPeers(const []);
-      _evaluateTopology();
     } else {
       _broker.disconnect();
       _brokerTarget = '';
-      _evaluateTopology();
     }
+    _evaluateTopology();
   }
 
   // ---- 入站回调 ----
@@ -1034,6 +1042,7 @@ class WallState extends ChangeNotifier {
 
   void _onConn(ConnState s) {
     _conn = s;
+    if (!isP2p && s == ConnState.disconnected) _resetSnapshotOwnership();
     notifyListeners();
   }
 
@@ -1142,6 +1151,7 @@ class WallState extends ChangeNotifier {
   /// 解析成防御式模型后交给归约器匹配悬挂操作:落到不存在/已终态的键 → 归约器记陈旧
   /// (绝不完成更新的操作、绝不二次变更)。
   void _onCacheCleanupResult(Map<String, dynamic> payload) {
+    if (payload['dry_run'] is! bool) return;
     final r = CacheCleanupResult.fromMap(payload);
     final settled = _cacheOps.onCleanupResult(r, nowMs: _nowMs());
     if (settled == null) {
@@ -1404,8 +1414,14 @@ class WallState extends ChangeNotifier {
   // ---- 出站路由 ----
   /// 计算信封 `to`：单机→player:<id>；组→group:<id>；否则 broker(§2)。
   String _to({String? groupId, String? deviceId}) {
-    if (deviceId != null && deviceId.isNotEmpty) return 'player:$deviceId';
-    if (groupId != null && groupId.isNotEmpty) return 'group:$groupId';
+    if (deviceId != null) {
+      if (deviceId.trim().isEmpty) throw ArgumentError('设备 ID 不能为空');
+      return 'player:$deviceId';
+    }
+    if (groupId != null) {
+      if (groupId.trim().isEmpty) throw ArgumentError('分组 ID 不能为空');
+      return 'group:$groupId';
+    }
     return 'broker';
   }
 
@@ -1472,15 +1488,25 @@ class WallState extends ChangeNotifier {
     String? expectedPushId,
     String reason = 'manual',
   }) {
+    if (deviceId.trim().isEmpty ||
+        (mode != 'selected' && mode != 'unreferenced') ||
+        (mode == 'selected' && (itemIds == null || itemIds.isEmpty ||
+            itemIds.any((id) => id.trim().isEmpty))) ||
+        (!dryRun && (mode != 'selected' || expectedPushId == null ||
+            expectedPushId.trim().isEmpty))) {
+      throw ArgumentError('清理必须指定设备、有效条目和已确认的播放代次');
+    }
+    final ids = itemIds == null ? null : List<String>.unmodifiable(itemIds);
     final st = statusFor(deviceId);
     final supported = st?.supportsCacheCleanup ?? false;
     final online = st?.online ?? false;
     final reqId = _newCacheRequestId();
     final operationFingerprint = cacheCleanupFingerprint(
       target: 'device:$deviceId', mode: mode, dryRun: dryRun,
-      itemIds: itemIds, expectedPushId: expectedPushId, reason: reason);
+      itemIds: ids, expectedPushId: expectedPushId, reason: reason);
     final op = _cacheOps.beginCleanup(
       requestId: reqId, deviceId: deviceId, dryRun: dryRun,
+      mode: mode, itemIds: ids, expectedPushId: expectedPushId, reason: reason,
       operationFingerprint: operationFingerprint, nowMs: _nowMs(),
       supported: supported, online: online);
     if (op.isPending && !debugHoldOutboundCache) {
@@ -1492,7 +1518,7 @@ class WallState extends ChangeNotifier {
           // "all" and the controller's stored "device:<id>" fingerprint rejects
           // every result as operation_fingerprint_mismatch.
           Commands.cacheCleanup(
-            requestId: reqId, mode: mode, itemIds: itemIds, dryRun: dryRun,
+            requestId: reqId, mode: mode, itemIds: ids, dryRun: dryRun,
             expectedPushId: expectedPushId, reason: reason,
             deviceId: deviceId),
           deviceId: deviceId));
@@ -1527,17 +1553,18 @@ class WallState extends ChangeNotifier {
   }
 
   /// 重试:用新 request_id 重开某设备的清理(旧终态保留)。能力/在线重新判定。
-  CacheOperation cacheCleanupRetry({
-    required String deviceId,
-    String mode = 'unreferenced',
-    List<String>? itemIds,
-    bool dryRun = false,
-    String? expectedPushId,
-    String reason = 'manual',
-  }) =>
-      cacheCleanup(
-        deviceId: deviceId, mode: mode, itemIds: itemIds, dryRun: dryRun,
-        expectedPushId: expectedPushId, reason: reason);
+  CacheOperation cacheCleanupRetry(CacheOperation previous) {
+    if (!identical(previous, cacheOperationFor(previous.requestId, previous.deviceId)) ||
+        previous.kind != 'cleanup' || previous.isPending ||
+        previous.status == CacheOpStatus.success || cacheHasPending(previous.deviceId)) {
+      throw StateError('没有可重试的缓存清理请求');
+    }
+    return cacheCleanup(
+      deviceId: previous.deviceId, mode: previous.mode, dryRun: previous.dryRun,
+      itemIds: previous.itemIds, expectedPushId: previous.expectedPushId,
+      reason: previous.reason,
+    );
+  }
 
   /// 收割超时(UI/状态刷新时调)。任何悬挂操作到期转 timeout 终态并通知。
   void reapCacheTimeouts() {
@@ -1742,15 +1769,8 @@ class WallState extends ChangeNotifier {
     // progress job, count only devices that were online at dispatch time;
     // including offline inventory makes a broker-accepted push look like a
     // never-ending device job and inflates the batch denominator.
-    final affected = deviceId != null && deviceId.isNotEmpty
-        ? _wall.devices
-            .where((d) => d.deviceId == deviceId && d.online)
-            .map((d) => d.deviceId)
-            .toList()
-        : _wall.devices
-            .where((d) => d.groupId == groupId && d.online)
-            .map((d) => d.deviceId)
-            .toList();
+    final affected = _onlineTargets(groupId, deviceId: deviceId);
+    if (affected.isEmpty) throw StateError('没有在线的播放目标');
     // Generate the wire identity now, but do not mutate local progress until
     // _send confirms that the command was actually delivered.
     if (mode == 'replace' && items.isNotEmpty) {
@@ -1772,7 +1792,7 @@ class WallState extends ChangeNotifier {
     );
     // P2P commits only exact successful recipients. Broker acceptance has no
     // per-device result, so it uses the addressed target set.
-    final committed = deliveredTargets ?? affected.toSet();
+    final committed = deliveredTargets ?? affected;
     if (mode == 'replace' && isP2p) {
       _p2p.cancelSyncForTargets(committed);
     }
@@ -1789,9 +1809,27 @@ class WallState extends ChangeNotifier {
     }
   }
 
+  Set<String> _onlineTargets(String groupId, {String? deviceId}) {
+    final to = _to(groupId: groupId, deviceId: deviceId);
+    if (!_linksReady) throw StateError('链路未就绪');
+    if (deviceId != null && deviceById(deviceId)?.online != true) return const {};
+    if (isP2p) return _p2p.resolveTargets(to);
+    if (deviceId != null) return {deviceId};
+    return {
+      for (final d in _wall.devices)
+        if (d.online && d.deviceId.isNotEmpty && d.groupId == groupId) d.deviceId,
+    };
+  }
+
   String? _pushIdForDeviceIds(Iterable<String> deviceIds) {
-    final ids = deviceIds.map((id) => _jobPushId[id]).whereType<String>().toSet();
-    return ids.length == 1 ? ids.single : null;
+    String? common;
+    for (final id in deviceIds) {
+      final current = _jobPushId[id];
+      if (current == null || current.trim().isEmpty ||
+          (common != null && current != common)) return null;
+      common = current;
+    }
+    return common;
   }
 
   /// 一键同步播放(§9.1)：
@@ -1803,9 +1841,7 @@ class WallState extends ChangeNotifier {
     int startIndex = 0,
     int seekMs = 0,
   }) {
-    final targets = _wall.devices
-        .where((d) => d.groupId == groupId)
-        .map((d) => d.deviceId);
+    final targets = _onlineTargets(groupId);
     final pushId = _pushIdForDeviceIds(targets);
     if (pushId == null) throw StateError('当前播放任务缺少唯一 push_id');
     if (isP2p) {
@@ -1839,9 +1875,12 @@ class WallState extends ChangeNotifier {
       'resume', Commands.resume(groupId: groupId, deviceId: deviceId),
       groupId: groupId, deviceId: deviceId);
 
-  void stop({String? groupId, String? deviceId}) => _send(
-      'stop', Commands.stop(groupId: groupId, deviceId: deviceId),
-      groupId: groupId, deviceId: deviceId);
+  void stop({String? groupId, String? deviceId}) {
+    if (deviceId == null && groupId == null) throw ArgumentError('请选择停止目标');
+    final group = deviceId == null ? groupId : null;
+    _send('stop', Commands.stop(groupId: group, deviceId: deviceId),
+        groupId: group, deviceId: deviceId);
+  }
 
   void next({String? groupId, String? deviceId}) => _send(
       'next', Commands.next(groupId: groupId, deviceId: deviceId),
@@ -2468,9 +2507,7 @@ class WallState extends ChangeNotifier {
     int seekMs = 0,
     String? deviceId,
   }) {
-    final targetIds = deviceId != null && deviceId.isNotEmpty
-        ? <String>[deviceId]
-        : _wall.devices.where((d) => d.groupId == groupId).map((d) => d.deviceId);
+    final targetIds = _onlineTargets(groupId, deviceId: deviceId);
     final pushId = _pushIdForDeviceIds(targetIds);
     if (pushId == null) throw StateError('当前播放任务缺少唯一 push_id');
     if (isP2p) {

@@ -39,6 +39,17 @@ int main(int argc,char **argv) {
         sleep(10); return 0;
     }
     assert(argc==2);
+    if (!strcmp(argv[1], "stage") || !strcmp(argv[1], "adoption")) {
+        // Fresh process for each phase. Paths, pm and dumpsys are test-owned.
+        assert(getenv("TEST_APK_DIR"));
+        assert(chdir(getenv("TEST_APK_DIR")) == 0);
+        strcpy(target, "live.apk");
+        strcpy(backup, "backup");
+        strcpy(temporary, "new");
+        if (!strcmp(argv[1], "stage")) return !lmw_legacy_stage("incoming.apk");
+        lmw_legacy_reconcile_run(lmw_legacy_package_adopted());
+        return 0;
+    }
     if(!strcmp(argv[1],"read")) {
         char name[64]; snprintf(name,sizeof(name),"lmw_rel_test_%ld",(long)getpid());
         int server=lmw_bind_abstract(name); assert(server>=0);

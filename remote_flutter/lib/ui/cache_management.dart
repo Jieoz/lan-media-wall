@@ -283,18 +283,20 @@ class _CacheManagementViewState extends State<CacheManagementView> {
   /// 1) 清单多选(优先):mode=selected + 勾选 id + 设备当前 push_id(若有)
   /// 2) 演练候选:成功 dry-run 后的精确 id + observed_push_id
   Future<void> _commitCleanup({bool fromSelection = false}) async {
+    final state = _s;
+    final deviceId = widget.deviceId;
     final selected = _selectedItemIds.toList(growable: false);
     final fromSelect = fromSelection || selected.isNotEmpty;
     final candidates = fromSelect ? selected : _dryRunCandidates;
     final n = candidates.length;
-    if (n == 0) return;
+    if (n == 0 || deviceId.trim().isEmpty || candidates.any((id) => id.trim().isEmpty)) return;
 
     // 代次:清单多选用设备当前 push_id;演练用 dry-run 回传 observed_push_id。
     // 空闲设备无 push_id 时 fail-closed(播放端会 generation_mismatch),UI 直接拦。
     final String? generation = fromSelect
         ? (_status?.pushId)
         : _reviewedPushId;
-    if (generation == null || generation.isEmpty) {
+    if (generation == null || generation.trim().isEmpty) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
         ..clearSnackBars()
@@ -324,10 +326,10 @@ class _CacheManagementViewState extends State<CacheManagementView> {
         ],
       ),
     );
-    if (confirmed != true) return;
-    _s.reapCacheTimeouts();
-    final op = _s.cacheCleanup(
-      deviceId: widget.deviceId,
+    if (!mounted || confirmed != true || state != _s || deviceId != widget.deviceId ||
+        !_online || !_supportsCleanup || state.cacheHasPending(deviceId)) return;
+    final op = state.cacheCleanup(
+      deviceId: deviceId,
       mode: 'selected',
       dryRun: false,
       itemIds: candidates,
@@ -343,14 +345,9 @@ class _CacheManagementViewState extends State<CacheManagementView> {
 
   void _retryCleanup() {
     _s.reapCacheTimeouts();
-    final candidates = _dryRunCandidates;
-    final op = _s.cacheCleanupRetry(
-      deviceId: widget.deviceId,
-      mode: candidates.isEmpty ? 'unreferenced' : 'selected',
-      dryRun: _cleanupOp?.dryRun ?? false,
-      itemIds: candidates.isEmpty ? null : candidates,
-      expectedPushId: (_cleanupOp?.dryRun ?? false) ? null : _reviewedPushId,
-    );
+    final previous = _cleanupOp;
+    if (previous == null || _s.cacheHasPending(widget.deviceId)) return;
+    final op = _s.cacheCleanupRetry(previous);
     setState(() => _cleanupReq = op.requestId);
   }
 

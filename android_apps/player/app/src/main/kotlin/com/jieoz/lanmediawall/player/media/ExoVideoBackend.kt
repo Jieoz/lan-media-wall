@@ -210,10 +210,10 @@ class ExoVideoBackend(context: Context) : VideoBackend {
             val p = player ?: return@runOnMain
             beginLoad(uri, loop, "loadPaused", seekMs)
             p.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
-            p.setMediaItem(ExoMediaItem.fromUri(uri))
             p.playWhenReady = false
+            // STATE_READY must describe the requested position, including on a warm player.
+            p.setMediaItem(ExoMediaItem.fromUri(uri), seekMs.coerceAtLeast(0L))
             p.prepare()
-            if (seekMs > 0) p.seekTo(seekMs)
         }
     }
 

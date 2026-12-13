@@ -231,7 +231,7 @@ jobs:
           test -n "$NDK_BIN"
           CC="$NDK_BIN/armv7a-linux-androideabi21-clang"
           "$CC" -Os -static -fno-PIE -Wall -Wextra -Werror -s \
-            -o scripts/lmw_root_daemon scripts/lmw_root_daemon.c scripts/lmw_tls_alignment_anchor.S
+            -o scripts/lmw_root_daemon scripts/lmw_root_daemon.c scripts/lmw_tls_alignment_anchor.S -lz
           LLVM_READELF="$NDK_BIN/llvm-readelf"
           test -x "$LLVM_READELF"
           export PATH="$NDK_BIN:$PATH"
@@ -285,7 +285,7 @@ jobs:
           # The simulator includes production transaction code with sandbox paths.
           # It has no daemon main/socket caller, so those helpers are intentionally unused.
           gcc -Wall -Wextra -Werror -Wno-unused-function \
-            -o /tmp/android-ota-simulator scripts/tests/test_android_ota_simulator.c
+            -o /tmp/android-ota-simulator scripts/tests/test_android_ota_simulator.c -lz
           /tmp/android-ota-simulator
           # 1b) Host regression test for the ELF gate itself: prove it REJECTS a
           #     dynamic binary referencing signal() and ACCEPTS a static one
@@ -313,7 +313,7 @@ jobs:
           fi
           CC="$NDK_BIN/armv7a-linux-androideabi21-clang"
           "$CC" -Os -static -fno-PIE -Wall -Wextra -Werror -s \
-            -o scripts/lmw_root_daemon scripts/lmw_root_daemon.c scripts/lmw_tls_alignment_anchor.S
+            -o scripts/lmw_root_daemon scripts/lmw_root_daemon.c scripts/lmw_tls_alignment_anchor.S -lz
           file scripts/lmw_root_daemon
           # 3) SHIP GATE: fail the build unless the produced armv7 binary is fully
           #    static (no PT_INTERP / DT_NEEDED) and free of API19-unsafe undefined

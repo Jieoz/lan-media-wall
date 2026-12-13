@@ -173,6 +173,23 @@ check_daemon_candidate() {
   )
 }
 
+verify_setup_apk() {
+  (
+    log="$DAEMON_SRC.verify-$$"
+    chmod 0755 "$DAEMON_SRC" || exit 1
+    "$DAEMON_SRC" -verify-apk >"$log" &
+    verifier=$!
+    ( sleep 8; kill -9 "$verifier" 2>/dev/null ) >/dev/null 2>&1 &
+    watchdog=$!
+    wait "$verifier"; rc=$?
+    kill -9 "$watchdog" 2>/dev/null
+    wait "$watchdog" 2>/dev/null
+    proof="$(cat "$log" 2>/dev/null)"
+    rm -f "$log"
+    [ "$rc" = 0 ] && [ "$proof" = verified ] && cmp "$APK_SRC" "$DST"
+  )
+}
+
 install_daemon() {
   uid="$(pkg_uid "$PKG")"
   if [ -z "$uid" ]; then
@@ -434,6 +451,10 @@ bind_home() {
 # ---------------------------------------------------------------------------
 id | grep -q "uid=0" || { echo "ERROR: not root (uid!=0). This box needs root adb." >&2; exit 1; }
 
+if [ -e "$DST.lmw-proof" ] && [ -e "$DST.lmw-backup" ]; then
+  echo "ERROR: pending OTA rollback must be reconciled before setup." >&2
+  exit 1
+fi
 phase="$(cat "$PHASE" 2>/dev/null)"
 [ -z "$phase" ] && phase=start
 
@@ -504,6 +525,12 @@ installed)
     echo start > "$PHASE"
     exit 1
   fi
+  # The same path can still refer to a previous build in PackageManager.
+  # Compare this upload and ask the candidate to check the slot's manifest.
+  if [ -e "$DST.lmw-proof" ] || ! verify_setup_apk; then
+    echo "ERROR: cannot verify PackageManager adopted the uploaded APK version; keeping rollback." >&2
+    exit 1
+  fi
   ver="$(pkg_version "$PKG")"
   before="$(cat "$BEFORE_FILE" 2>/dev/null)"
   echo "[phase 2/2: configure] $PKG versionName=${ver:-?}"
@@ -513,6 +540,9 @@ installed)
 
   # Install + start + PROBE-verify the root daemon (replaces the old setuid helper).
   install_daemon || { echo "ERROR: root daemon provisioning/probe failed; remote restart/update unavailable." >&2; exit 1; }
+  # Setup created its own backup without an OTA proof. Retire it only after
+  # both the uploaded APK and the daemon have been verified.
+  [ ! -e "$DST.lmw-proof" ] && cmp "$APK_SRC" "$DST" && rm -f "$DST.lmw-backup" || exit 1
 
   # Prime autostart (stopped-state lift) so BOOT_COMPLETED fires on future boots.
   am start -n "$MAIN" >/dev/null 2>&1 && echo "  autostart primed (am start)."

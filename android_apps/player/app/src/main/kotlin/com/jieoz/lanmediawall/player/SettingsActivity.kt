@@ -279,7 +279,7 @@ class SettingsActivity : AppCompatActivity() {
         ConnState.set(ConnState.Phase.STARTING, getString(R.string.conn_requesting_service))
         serviceStartElapsedMs = android.os.SystemClock.elapsedRealtime()
         val svc = Intent(this, PlayerService::class.java).apply {
-            action = PlayerService.ACTION_START
+            action = PlayerService.ACTION_RECONNECT
         }
         try {
             ContextCompat.startForegroundService(this, svc)

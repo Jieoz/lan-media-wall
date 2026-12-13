@@ -22,6 +22,7 @@ import os
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 import config as config_mod
@@ -90,6 +91,17 @@ VISUAL_EOF_POLL_S = 0.5
 MUSIC_EOF_POLL_S = 0.1
 
 
+@dataclass
+class _Preparation:
+    owner: Any
+    session_id: Optional[str]
+    index: int
+    seek_ms: int
+    path: Optional[str] = None
+    controller: Any = None
+    consumed: bool = False
+
+
 class Player:
     def __init__(self, cfg: config_mod.Config, *, cohost: Optional[bool] = None):
         self.cfg = cfg
@@ -142,6 +154,9 @@ class Player:
         self.play_state = "idle"
         self.playlist: Optional[Dict[str, Any]] = None
         self._pending_prepare: Optional[Dict[str, Any]] = None
+        self._preparation: Optional[_Preparation] = None
+        self._visual_generation = 0
+        self._visual_stopped = False
         self.index = 0
         current_mode = PlaybackMode.parse(self.state.runtime_mode) or PlaybackMode.VISUAL
         previous_mode = (PlaybackMode.parse(self.state.previous_active_mode)
@@ -176,6 +191,8 @@ class Player:
         # §6.3 carousel: pending "hold this image for duration_ms, then advance"
         # timer. Cancelled by any new prepare/play_at/advance/stop.
         self._dwell_task: Optional[asyncio.Task] = None
+        self._dwell_deadline: Optional[float] = None
+        self._paused_dwell: Optional[float] = None
         # §8.5 boundary_only loop resync (mirrors the Android fleet). mpv keeps
         # its own seamless loop; we sample once per master-clock lap and correct
         # only sustained drift, so a weak box never gets a seek storm. Any
@@ -207,7 +224,9 @@ class Player:
         self.ws = None  # BrokerClient | P2PServer
 
     # --- mpv helper: run a blocking IPC call off the event loop -------
-    async def _mpv(self, fn, *args, **kwargs):
+    async def _mpv(self, fn, *args, required=False, **kwargs):
+        if required:
+            return await asyncio.to_thread(getattr(self.mpv, fn), *args, **kwargs)
         if self.mpv is None:
             return None
         return await asyncio.to_thread(self._mpv_sync, fn, *args, **kwargs)
@@ -279,7 +298,7 @@ class Player:
             # auto off → trust the configured broker host/port (mode A).
             found = topology_mod.BrokerFound(
                 host=self.cfg.get("broker", "host", default="127.0.0.1"),
-                port=int(self.cfg.get("broker", "port", default=8770)),
+                port=self.cfg.broker_port,
                 auth_mode=self.auth.mode, key_mode=self.auth.key_mode)
         return topology_mod.decide_topology(
             found, cohost=False, fallback_auth_mode=fallback_mode,
@@ -318,9 +337,8 @@ class Player:
             self._spawn_cohost_broker()
         # discovered/cohost brokers are plain WS (the hint is host:ws_port);
         # WSS is only used for an explicitly-configured dedicated broker.
-        if not decision.cohost_broker and self.cfg.get("broker", "use_wss",
-                                                        default=False):
-            url = f"wss://{decision.host}:{int(decision.port) + 1}"
+        if not decision.cohost_broker and self._transport_intent() == "broker":
+            url = self.cfg.broker_url
         else:
             url = f"ws://{decision.host}:{decision.port}"
         log.info("topology=%s → connecting as client to %s (auth_mode=%s)",
@@ -576,6 +594,7 @@ class Player:
         optimistic-concurrency token controllers echo back as base_revision."""
         psk = self.cfg.psk
         psk_configured = bool(psk) and psk != config_mod.DEFAULT_PSK_PLACEHOLDER
+        dedicated = self._transport_intent() == "broker"
         return {
             "revision": self.state.config_revision,
             "values": {
@@ -589,9 +608,9 @@ class Player:
             # transport is a separate high-risk surface; expose non-secret
             # current wiring so the UI can show it without a rotate round-trip.
             "transport": {
-                "broker_host": self.state.broker_host,
-                "broker_port": self.state.broker_port,
-                "use_wss": self.state.use_wss,
+                "broker_host": self.cfg.get("broker", "host") if dedicated else None,
+                "broker_port": self.cfg.broker_port if dedicated else None,
+                "use_wss": bool(self.cfg.get("broker", "use_wss")) if dedicated else None,
                 "transport_mode": self._transport_intent(),
                 "auto_discovery": self._transport_intent() == "auto",
             },
@@ -1015,6 +1034,7 @@ class Player:
                     str(payload.get("playlist_id") or ""), lock_held=True)
                 return
             self._cancel_session_tasks()
+            self._visual_stopped = False
             self.playlist = dict(payload)
             self.index = 0
             self.state.store_playlist(self.playlist)
@@ -1036,6 +1056,7 @@ class Player:
         current index/task, show the idle black/placeholder — cache inventory on
         disk is deliberately left intact."""
         active_playlist_id = (self.playlist or {}).get("playlist_id")
+        self._pending_prepare = None
         self._cancel_session_tasks()
         if self.runtime_mode.current is PlaybackMode.VISUAL:
             await self._mpv("stop")
@@ -1052,8 +1073,6 @@ class Player:
     async def _h_prepare(self, payload, env) -> None:
         if self.runtime_mode.current is not PlaybackMode.VISUAL:
             return
-        if self._barrier_task and not self._barrier_task.done():
-            self._barrier_task.cancel()
         pid = payload.get("playlist_id")
         push_id = payload.get("push_id")
         prepare_id = payload.get("prepare_id")
@@ -1064,7 +1083,7 @@ class Player:
         # 不立刻回 ready:false,而是后台等下载+校验完成再回 ready:true,让全员统一从头起播。
         prefetch_barrier = bool(payload.get("prefetch", False))
         barrier_timeout_ms = int(payload.get("barrier_timeout_ms", 120000))
-        pl = self._resolve_playlist(pid)
+        pl = self._active_playlist(pid)
         if not push_id:
             return
         if not pl or pl.get("push_id") != push_id:
@@ -1074,75 +1093,67 @@ class Player:
                 self._pending_prepare["prepare_id"] = prepare_id
             logging.info(f"prepare_parked pid={pid} push={push_id}")
             return
+        owner = self.ws
+        if owner is None:
+            return
+        reply = {"device_id": self.device_id, "playlist_id": pid,
+                 "prepare_id": prepare_id, "group_id": group_id, "ready": False}
+        items = pl.get("items", [])
+        if not 0 <= start_index < len(items):
+            await owner.send("ready", reply)
+            return
         self._pending_prepare = None
-        ready = False
-        self._cancel_dwell()  # §6.3: a new session voids any pending dwell
-        if pl is not None:
-            items = pl.get("items", [])
-            if 0 <= start_index < len(items):
-                item = items[start_index]
-                with self._cache_generation_lock:
-                    self.playlist = pl
-                    self.index = start_index
-                if self.downloader.is_ready(item["item_id"]):
-                    path = str(self.downloader.ready_path(item["item_id"]))
-                    # §6.1: an image has no decoder to prime — it's shown at the
-                    # sync instant (play_at). A video primes paused so play_at
-                    # just flips pause off.
-                    if item.get("type") != "image":
-                        await self._mpv("play_paused", path, seek_ms=seek_ms)
-                    self.play_state = "buffering"
-                    ready = True
-                elif prefetch_barrier:
-                    # §21 栅栏:后台等缓存完成再回 ready,不阻塞事件循环。保留 task 引用,
-                    # 否则 asyncio 可能在其运行前将其回收(fire-and-forget 陷阱)。
-                    self.downloader.prefetch([item], priority=True)
-                    self._barrier_task = asyncio.ensure_future(
-                        self._await_cache_then_ready(
-                            pid, prepare_id, group_id, item, seek_ms,
-                            barrier_timeout_ms))
-                    return
-                else:
-                    # 非栅栏路径:not cached yet — kick a fetch; report not-ready
-                    self.downloader.prefetch([item], priority=True)
-        await self.ws.send("ready", {
-            "device_id": self.device_id,
-            "playlist_id": pid,
-            "prepare_id": prepare_id,
-            "group_id": group_id,
-            "ready": ready,
-        })
+        self._visual_stopped = False
+        self._cancel_session_tasks()
+        prep = _Preparation(owner, payload.get("sync_session_id"), start_index, seek_ms)
+        self._preparation = prep
+        with self._cache_generation_lock:
+            self.playlist = pl
+            self.index = start_index
+        # §21 covers the entire playlist, even for a nonzero start index.
+        missing = [i for i in items if not self.downloader.is_ready(i["item_id"])]
+        if missing:
+            self.downloader.prefetch(missing, priority=True)
+            if not prefetch_barrier:
+                await owner.send("ready", reply)
+                return
+            self._barrier_task = asyncio.create_task(self._await_cache_then_ready(
+                items, reply, barrier_timeout_ms, prep))
+            return
+        await self._prime_and_reply(items[start_index], reply, prep)
 
     async def _await_cache_then_ready(
-            self, pid, prepare_id, group_id, item, seek_ms: int,
-            timeout_ms: int) -> None:
-        """§21 预缓存栅栏:轮询该 item 的缓存态,ready 后 prime 并回 ready:true;
-        超时则回 ready:false,让控制端按"已就绪者"降级起播(不无限等)。"""
+            self, items, reply, timeout_ms: int, prep: _Preparation) -> None:
         deadline = self._loop_time() + timeout_ms / 1000.0
-        item_id = item["item_id"]
-        while self._loop_time() < deadline:
-            if self.downloader.is_ready(item_id):
-                path = str(self.downloader.ready_path(item_id))
-                if item.get("type") != "image":
-                    await self._mpv("play_paused", path, seek_ms=seek_ms)
-                self.play_state = "buffering"
-                await self.ws.send("ready", {
-                    "device_id": self.device_id,
-                    "playlist_id": pid,
-                    "prepare_id": prepare_id,
-                    "group_id": group_id,
-                    "ready": True,
-                })
+        while prep.owner is self.ws and (remaining := deadline - self._loop_time()) > 0:
+            if all(self.downloader.is_ready(i["item_id"]) for i in items):
+                await self._prime_and_reply(items[prep.index], reply, prep)
                 return
-            await asyncio.sleep(0.5)
-        # 超时未就绪:如实上报,交给控制端/broker 决定降级。
-        await self.ws.send("ready", {
-            "device_id": self.device_id,
-            "playlist_id": pid,
-            "prepare_id": prepare_id,
-            "group_id": group_id,
-            "ready": False,
-        })
+            await asyncio.sleep(min(0.5, remaining))
+        if prep.owner is self.ws and prep is self._preparation:
+            await prep.owner.send("ready", reply)
+
+    async def _prime_and_reply(self, item, reply, prep: _Preparation) -> None:
+        path = self.downloader.ready_path(item["item_id"])
+        controller = self.mpv
+        ready = path is not None and (item.get("type") == "image" or
+                                      await self._prime_video(str(path), prep.seek_ms))
+        if prep is not self._preparation or prep.owner is not self.ws:
+            return
+        if ready and controller is self.mpv:
+            prep.path = str(path)
+            prep.controller = controller
+            self.play_state = "buffering"
+            reply["ready"] = True
+        await prep.owner.send("ready", reply)
+
+    async def _prime_video(self, path: str, seek_ms: int) -> bool:
+        try:
+            await self._mpv("play_paused", path, seek_ms=seek_ms, required=True)
+            return True
+        except Exception as exc:
+            self._errors.append(f"video_prime:{type(exc).__name__}")
+            return False
 
     @staticmethod
     def _loop_time() -> float:
@@ -1157,61 +1168,87 @@ class Player:
         start_index = int(payload.get("start_index", self.index))
         seek_ms = int(payload.get("seek_ms", 0))
         play_at = int(payload.get("play_at", 0))
-        pl = self._resolve_playlist(pid)
-        if not pl or not push_id or pl.get("push_id") != push_id:
+        pl = self._active_playlist(pid)
+        if self._visual_stopped or not pl or not push_id or pl.get("push_id") != push_id:
             return
         items = pl.get("items", [])
         if not (0 <= start_index < len(items)):
             return
-        with self._cache_generation_lock:
-            self.playlist = pl
-            self.index = start_index
         item = items[start_index]
         path = self.downloader.ready_path(item["item_id"])
-        if path is None:
+        session = payload.get("sync_session_id")
+        prep = self._preparation
+        if prep is not None:
+            if (prep.owner is not self.ws or prep.consumed or prep.path is None
+                    or prep.controller is not self.mpv or prep.path != str(path)
+                    or prep.index != start_index or prep.seek_ms != seek_ms
+                    or (prep.session_id and prep.session_id != session)):
+                return
+            prep.consumed = True
+            prep.session_id = session
+        elif path is None:
             # last-ditch: play from URL if not cached (degrade, don't go black)
             path = item.get("url")
         if path is None:
             self._errors.append("play_at-no-source")
             return
+        with self._cache_generation_lock:
+            self.index = start_index
         # cancel any pending scheduled start / image dwell
+        self._visual_generation += 1
         if self._play_task and not self._play_task.done():
             self._play_task.cancel()
         self._cancel_dwell()
-        self._persist_last_task(pid, start_index, seek_ms)
+        self._cancel_loop_boundary_sync("play_at")
+        self.play_state = "buffering"
         self._play_task = asyncio.create_task(
-            self._scheduled_start(str(path), seek_ms, play_at, item))
+            self._scheduled_start(str(path), seek_ms, play_at, item,
+                                  str(session or push_id), prep is not None,
+                                  self._visual_generation))
 
     async def _scheduled_start(self, path: str, seek_ms: int, play_at: int,
-                               item: Dict[str, Any]) -> None:
+                               item: Dict[str, Any], session_id: str, primed: bool,
+                               generation: int) -> None:
         """§8.2 fold play_at (master clock) → local target, then start. A video
         is primed paused and unpaused at the instant; an image is shown at the
         instant and its dwell armed so the carousel advances (§6.3)."""
-        if item.get("type") == "image":
-            await self._await_local(self.clock.to_local(play_at))
-            if self.runtime_mode.current is not PlaybackMode.VISUAL:
+        image = item.get("type") == "image"
+        if not image:
+            # Re-loading a prepared video discards the decoder state at the deadline.
+            if not primed and not await self._prime_video(path, seek_ms):
+                if generation == self._visual_generation:
+                    self.play_state = "idle"
                 return
-            await self._mpv("show_image", path)
-            self.play_state = "playing"
+            if generation != self._visual_generation or self.playlist is None:
+                return
+            await self._mpv("set_loop_file", resolve_loop_mode(self.playlist) is LoopMode.ONE)
+        await self._await_local(self.clock.to_local(play_at))
+        if (generation != self._visual_generation or
+                self.runtime_mode.current is not PlaybackMode.VISUAL):
+            return
+        try:
+            if image:
+                await self._mpv("show_image", path, required=True)
+            else:
+                await self._mpv("set_pause", False, required=True)
+        except Exception as exc:
+            if generation == self._visual_generation:
+                self.play_state = "idle"
+                self._errors.append(f"play_at:{type(exc).__name__}")
+            return
+        if generation != self._visual_generation:
+            return
+        self.play_state = "playing"
+        self._persist_last_task((self.playlist or {}).get("playlist_id"), self.index, seek_ms)
+        if image:
             self._arm_dwell(item)
             return
-        # video: ensure file is loaded & paused at seek (idempotent if prepare
-        # did it), then unpause at the exact local instant.
-        await self._mpv("play_paused", path, seek_ms=seek_ms)
-        # §6.3 ONE: seamless in-decoder repeat; other modes advance on eof.
-        await self._mpv("set_loop_file",
-                        resolve_loop_mode(self.playlist) is LoopMode.ONE)
-        await self._await_local(self.clock.to_local(play_at))
-        if self.runtime_mode.current is not PlaybackMode.VISUAL:
-            return
-        await self._mpv("set_pause", False)
-        self.play_state = "playing"
         log.info("play_at fired: now=%d offset=%d", now_ms(), self.clock.offset_ms)
         # §8.5 a seamless single-video loop free-runs on the local clock; sample
         # each shared lap boundary so this screen stays with the Android boxes.
         if self.playlist and resolve_loop_mode(self.playlist) is LoopMode.ONE:
             self._arm_loop_boundary_sync(
-                session_id=str((self.playlist or {}).get("push_id") or ""),
+                session_id=session_id,
                 item_id=str(item.get("item_id") or ""),
                 play_at_master_ms=int(play_at),
                 base_seek_ms=int(seek_ms),
@@ -1334,6 +1371,10 @@ class Player:
             return
         if self._resume_task and not self._resume_task.done():
             self._resume_task.cancel()
+        if self._dwell_deadline is not None:
+            remaining = max(0.0, self._dwell_deadline - self._loop_time())
+            self._cancel_dwell()
+            self._paused_dwell = remaining
         await self._mpv("set_pause", True)
         self.play_state = "paused"
         # §8.5 pausing breaks the play_at→content projection (paused wall time is
@@ -1351,15 +1392,19 @@ class Player:
             self._resume_task = asyncio.create_task(
                 self._scheduled_resume(self.clock.to_local(int(play_at))))
             return
-        await self._mpv("set_pause", False)
-        self.play_state = "playing"
+        await self._scheduled_resume(None)
 
-    async def _scheduled_resume(self, local_target: int) -> None:
-        await self._await_local(local_target)
+    async def _scheduled_resume(self, local_target: Optional[int]) -> None:
+        if local_target is not None:
+            await self._await_local(local_target)
         await self._mpv("set_pause", False)
         self.play_state = "playing"
+        if self._paused_dwell is not None:
+            self._start_dwell(self._paused_dwell)
 
     def _cancel_session_tasks(self) -> None:
+        self._visual_generation += 1
+        self._preparation = None
         current = asyncio.current_task()
         for task in (self._play_task, self._barrier_task, self._resume_task,
                      self._restore_task):
@@ -1373,6 +1418,15 @@ class Player:
     async def _h_stop(self, payload, env) -> None:
         if not self._targets_me(payload):
             return
+        if self.runtime_mode.current is PlaybackMode.VISUAL:
+            for key in ("playlist_id", "push_id"):
+                if key in payload and payload[key] != (self.playlist or {}).get(key):
+                    return
+            if (payload.get("sync_session_id") and self._preparation and
+                    self._preparation.session_id != payload["sync_session_id"]):
+                return
+            self._visual_stopped = True
+            self._pending_prepare = None
         self._cancel_session_tasks()
         await self._mpv("stop")
         self._apply_idle_screen()
@@ -1420,47 +1474,70 @@ class Player:
                     new_index %= len(items)
                 else:
                     return  # NONE clamps at the boundary
+        item = items[new_index]
+        self._visual_generation += 1
+        generation = self._visual_generation
+        path = self.downloader.ready_path(item["item_id"])
+        if not path and item["item_id"] not in self.downloader.cache_status():
+            # A process restart only reindexes the first item up front.
+            await asyncio.to_thread(self.downloader.restore_cached, [item])
+            path = self.downloader.ready_path(item["item_id"])
+        path = path or item.get("url")
+        if not path or generation != self._visual_generation:
+            return
+        self._cancel_loop_boundary_sync("advance")
         with self._cache_generation_lock:
             self.index = new_index
-        item = items[new_index]
-        path = self.downloader.ready_path(item["item_id"]) or item.get("url")
-        if not path:
-            return
         # §6.1: an image is shown + its dwell armed; a video is loaded and the
         # eof watch loop auto-advances it on end.
         if item.get("type") == "image":
             await self._mpv("show_image", str(path))
+            if generation != self._visual_generation:
+                return
             self.play_state = "playing"
             self._arm_dwell(item)
         else:
             await self._mpv("loadfile", str(path), "replace")
+            if generation != self._visual_generation:
+                return
             # §6.3 ONE: let mpv loop the file inside its own decoder (seamless,
             # no reload/seam, single decoder). Other modes advance on eof.
             await self._mpv("set_loop_file", mode is LoopMode.ONE)
+            if generation != self._visual_generation:
+                return
             await self._mpv("set_pause", False)
+            if generation != self._visual_generation:
+                return
             self.play_state = "playing"
         self._persist_last_task(self.playlist.get("playlist_id"),
                                 new_index, 0)
 
     # --- §6.3 automatic progression (image dwell + video eof) --------
     def _cancel_dwell(self) -> None:
-        if self._dwell_task and not self._dwell_task.done():
-            self._dwell_task.cancel()
+        task = self._dwell_task
+        if task and task is not asyncio.current_task() and not task.done():
+            task.cancel()
         self._dwell_task = None
+        self._dwell_deadline = self._paused_dwell = None
 
     def _arm_dwell(self, item: Dict[str, Any]) -> None:
         """Hold the current image for its duration_ms (default
         DEFAULT_IMAGE_DWELL_MS) then step forward (§6.3)."""
-        self._cancel_dwell()
         dwell = item.get("duration_ms") or DEFAULT_IMAGE_DWELL_MS
-        self._dwell_task = asyncio.create_task(self._dwell_then_advance(int(dwell)))
+        self._start_dwell(max(0, int(dwell)) / 1000.0)
 
-    async def _dwell_then_advance(self, dwell_ms: int) -> None:
+    def _start_dwell(self, seconds: float) -> None:
+        self._cancel_dwell()
+        self._dwell_deadline = self._loop_time() + seconds
+        self._dwell_task = asyncio.create_task(self._dwell_then_advance(seconds))
+
+    async def _dwell_then_advance(self, seconds: float) -> None:
         try:
-            await asyncio.sleep(max(0, dwell_ms) / 1000.0)
+            await asyncio.sleep(seconds)
         except asyncio.CancelledError:
             return
-        if self.runtime_mode.current is PlaybackMode.VISUAL:
+        if (self.runtime_mode.current is PlaybackMode.VISUAL and
+                self.play_state == "playing" and self._dwell_task is asyncio.current_task()):
             await self._advance(+1)
 
     def _music_snapshot_failed(self, snap: Dict[str, Any],
@@ -1497,7 +1574,12 @@ class Player:
             if item is None or item.get("type") == "image":
                 seen_eof = False
                 continue
+            generation = self._visual_generation
+            visual = self.runtime_mode.current is PlaybackMode.VISUAL
             snap = await self._mpv("snapshot") or {}
+            if visual and (generation != self._visual_generation or self.play_state != "playing"):
+                seen_eof = False
+                continue
             if self.runtime_mode.current is PlaybackMode.MUSIC and \
                     self._music_snapshot_failed(snap):
                 failed_id = self.music_queue.current
@@ -1660,8 +1742,7 @@ class Player:
         old_host = self.state.broker_host or (
             str(self.cfg.get("broker", "host", default=""))
             if old_mode == "broker" else "")
-        old_port = self.state.broker_port or int(
-            self.cfg.get("broker", "port", default=8770))
+        old_port = self.cfg.broker_port
         old_wss = self.state.use_wss
         if old_wss is None:
             old_wss = bool(self.cfg.get("broker", "use_wss", default=False))
@@ -1916,12 +1997,13 @@ class Player:
             return grp == self.group_id
         return True
 
-    def _resolve_playlist(self, pid: Optional[str]) -> Optional[Dict[str, Any]]:
+    def _active_playlist(self, pid: Optional[str]) -> Optional[Dict[str, Any]]:
         if self.playlist and self.playlist.get("playlist_id") == pid:
             return self.playlist
-        if pid and pid in self.state.playlists:
-            return self.state.playlists[pid]
         return None
+
+    def _resolve_playlist(self, pid: Optional[str]) -> Optional[Dict[str, Any]]:
+        return self._active_playlist(pid) or self.state.playlists.get(pid)
 
     def _current_item(self) -> Optional[Dict[str, Any]]:
         if self.runtime_mode.current is PlaybackMode.STANDBY:
@@ -1945,6 +2027,7 @@ class Player:
         else:
             self.state.set_last_task({
                 "playlist_id": pid, "index": index, "seek_ms": seek_ms,
+                "push_id": (self.playlist or {}).get("push_id"),
                 "volume": self.volume, "muted": self.muted})
 
     async def _resume_last(self, generation: Optional[int] = None) -> None:
@@ -1966,6 +2049,9 @@ class Player:
             self._apply_idle_screen()
             return
         pl = self._resolve_playlist(task.get("playlist_id"))
+        if ((self.playlist is not None and pl is not self.playlist) or
+                (pl and task.get("push_id") and task["push_id"] != pl.get("push_id"))):
+            return
         if pl is None:
             self._apply_idle_screen()
             return
@@ -1978,8 +2064,14 @@ class Player:
             self.playlist = pl
             self.index = idx
         item = items[idx]
+        epoch = self._visual_generation
+
+        def current() -> bool:
+            return (generation == self.mode_generation and epoch == self._visual_generation
+                    and self.runtime_mode.current is PlaybackMode.VISUAL)
+
         await asyncio.to_thread(self.downloader.restore_cached, [item])
-        if generation != self.mode_generation:
+        if not current():
             return
         path = self.downloader.ready_path(item["item_id"]) or item.get("url")
         if not path:
@@ -1987,37 +2079,30 @@ class Player:
             return
         self._cancel_dwell()
         await self._mpv("set_volume", int(task.get("volume", self.volume)))
-        if generation != self.mode_generation or \
-                self.runtime_mode.current is not PlaybackMode.VISUAL:
+        if not current():
             return
         await self._mpv("set_mute", bool(task.get("muted", self.muted)))
-        if generation != self.mode_generation or \
-                self.runtime_mode.current is not PlaybackMode.VISUAL:
+        if not current():
             return
         if item.get("type") == "image":
             await self._mpv("show_image", str(path))
-            if generation != self.mode_generation or \
-                    self.runtime_mode.current is not PlaybackMode.VISUAL:
+            if not current():
                 return
             self.play_state = "playing"
             self._arm_dwell(item)
             return
         await self._mpv("loadfile", str(path), "replace")
-        if generation != self.mode_generation or \
-                self.runtime_mode.current is not PlaybackMode.VISUAL:
+        if not current():
             return
         await self._mpv("set_loop_file",
                         resolve_loop_mode(self.playlist) is LoopMode.ONE)
-        if generation != self.mode_generation or \
-                self.runtime_mode.current is not PlaybackMode.VISUAL:
+        if not current():
             return
         await self._mpv("seek_abs_ms", int(task.get("seek_ms", 0)))
-        if generation != self.mode_generation or \
-                self.runtime_mode.current is not PlaybackMode.VISUAL:
+        if not current():
             return
         await self._mpv("set_pause", False)
-        if generation != self.mode_generation or \
-                self.runtime_mode.current is not PlaybackMode.VISUAL:
+        if not current():
             return
         self.play_state = "playing"
 
@@ -2030,17 +2115,18 @@ class Player:
         always = bool(tc.get("always_collect", False))
         while True:
             await asyncio.sleep(interval)
-            if not self.ws.connected:
+            ws = self.ws
+            if ws is None or not ws.connected:
                 continue
             # bandwidth gate (§6.4): only when a controller is present, unless
             # configured to always collect.
             if not (always or self.controller_present):
                 continue
             res = await asyncio.to_thread(self.thumbnailer.capture)
-            if not res:
+            if not res or ws is not self.ws or not ws.connected:
                 continue
             seq, jpeg = res
-            await self.ws.send("thumb_meta", {
+            mid = await ws.send("thumb_meta", {
                 "device_id": self.device_id,
                 "item_id": (self._current_item() or {}).get("item_id", ""),
                 "runtime_mode": self.runtime_mode.current.value,
@@ -2048,7 +2134,8 @@ class Player:
                 "session_id": self.thumb_session,
                 "seq": seq,
                 "bytes": len(jpeg), "mime": "image/jpeg"})
-            await self.ws.send_binary(jpeg)
+            if mid and ws is self.ws and ws.connected:
+                await ws.send_binary(jpeg)
 
     # --- run ----------------------------------------------------------
     async def run(self) -> None:
@@ -2095,6 +2182,9 @@ class Player:
                 await self.ws.stop()
         except Exception:
             pass
+        if self._ws_task is not None:
+            self._ws_task.cancel()
+            await asyncio.gather(self._ws_task, return_exceptions=True)
         if self.discovery is not None:
             self.discovery.stop()
         if self.cohost_broker is not None:

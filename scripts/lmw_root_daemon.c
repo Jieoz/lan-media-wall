@@ -67,7 +67,7 @@
 //
 // Build (cloud CI, armv7, inside the NDK) — FULLY STATIC, NON-PIE:
 //   "$NDK/.../armv7a-linux-androideabi21-clang" -Os -static -fno-PIE -s
-//     -o scripts/lmw_root_daemon scripts/lmw_root_daemon.c
+//     -o scripts/lmw_root_daemon scripts/lmw_root_daemon.c scripts/lmw_tls_alignment_anchor.S -lz
 // WHY static+non-PIE (v1.14.1 root fix): the daemon runs on API19 bionic. A
 //   DYNAMIC build resolves libc symbols against the DEVICE bionic at exec time,
 //   and API19 does not export some symbols modern NDK headers reference (e.g.
@@ -433,7 +433,7 @@ static int lmw_legacy_should_restore_orphan_backup(int target_exists, int backup
 // `.lmw-backup` from a completed legacy stage must be reconciled against three
 // observable facts so the second OTA is never fail-closed AND unknown-good data
 // is never blindly deleted:
-//   * package_installed proves the boot scanner ADOPTED the staged target — the
+//   * package_installed means the scanner adopted the exact staged version — the
 //     backup is now stale and safe to COMMIT (delete).
 //   * a backup with NO target is an interrupted stage → RESTORE the orphan.
 //   * a target+backup with the package NOT installed cannot prove adoption, so
@@ -464,22 +464,16 @@ static int lmw_legacy_commit_verified(const char *backup, int version_verified) 
     return unlink(backup) == 0 || errno == ENOENT;
 }
 
-// §field-and-b2b90f28f7 (adoption proof) — pure. Does `pm path <pkg>` name EXACTLY
-// our staged legacy target as the package's ACTIVE codePath? API19 prints one
-// `package:/data/app/<pkg>-1.apk` line per active codePath. Matching our target
-// proves PackageManager ADOPTED the file the legacy stage placed — strictly
-// stronger than "a package by that name exists": a box that never rebooted (or
-// whose scanner took some OTHER apk) will NOT name our target, so we must not
-// commit (delete) the rollback backup. Any absent/other/empty path => 0 (unknown →
-// not adopted → retain backup). UpdateGuard already guarantees the staged APK is a
-// strictly-newer versionCode, so proven adoption of our exact file == version moved
-// forward; we do not need a second version probe to avoid deleting good rollback.
+// API19 reuses code paths. An exact path is necessary but cannot prove the
+// boot scanner has refreshed the recorded version.
 static int lmw_pm_path_names_target(const char *pm_path_out, const char *target) {
     if (!pm_path_out || !target) return 0;
     char expected[LMW_MAX_PATH + 16];
     int k = snprintf(expected, sizeof(expected), "package:%s", target);
     if (k < 0 || (size_t)k >= sizeof(expected)) return 0;
-    return lmw_pm_has_exact_line(pm_path_out, expected);
+    const char *line = pm_path_out + strspn(pm_path_out, " \t\r\n");
+    if (strncmp(line, expected, (size_t)k)) return 0;
+    return line[k + strspn(line + k, " \t\r\n")] == '\0';
 }
 
 // ---- §daemon-self-update: self-contained SHA-256 (pure, host-tested) --------
@@ -672,6 +666,40 @@ static int lmw_prepare_candidate_exec(const char *candidate_path) {
 
 #if !defined(LMW_DAEMON_TEST) || defined(LMW_DAEMON_INTEGRATION_TEST)
 static int lmw_copy_regular(const char *src, const char *dst);
+static int lmw_sha256_file(const char *path, char out_hex[65]);
+
+// Keep a root-created digest beside the slot. Write and sync it before moving
+// the old APK. Missing, partial or stale proof can never retire a backup.
+static int lmw_proof_path(char path[LMW_MAX_PATH]) {
+    int n = snprintf(path, LMW_MAX_PATH, "%s.lmw-proof", lmw_legacy_target_path());
+    return n > 0 && n < LMW_MAX_PATH;
+}
+
+static void lmw_clear_proof(void) {
+    char path[LMW_MAX_PATH];
+    if (lmw_proof_path(path)) unlink(path);
+}
+
+static int lmw_save_proof(void) {
+    char path[LMW_MAX_PATH], hex[65];
+    if (!lmw_proof_path(path) || lmw_sha256_file(lmw_legacy_temp_path(), hex)) return 0;
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return 0;
+    int ok = write(fd, hex, 64) == 64 && fsync(fd) == 0;
+    return close(fd) == 0 && ok;
+}
+
+static int lmw_matches_proof(void) {
+    char path[LMW_MAX_PATH], expected[65], actual[65];
+    if (!lmw_proof_path(path)) return 0;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return 0;
+    struct stat st;
+    int ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 64 &&
+             st.st_uid == geteuid() && !(st.st_mode & 022) && read(fd, expected, sizeof(expected)) == 64;
+    close(fd);
+    return ok && !lmw_sha256_file(lmw_legacy_target_path(), actual) && !memcmp(actual, expected, 64);
+}
 
 // Stage for the boot package scanner without ever uninstalling. The existing APK
 // is moved to a fixed backup first; every later failure restores it. The new APK
@@ -695,9 +723,11 @@ static int lmw_legacy_stage(const char *verified_apk) {
     // Presence is not adoption. Only the existing verified reconcile may commit
     // a pending backup; until then reject another stage and keep known-good A.
     if (had_old && access(lmw_legacy_backup_path(), F_OK) == 0) return 0;
+    lmw_clear_proof();
     if (unlink(lmw_legacy_temp_path()) != 0 && errno != ENOENT) return 0;
     if (lmw_copy_regular(verified_apk, lmw_legacy_temp_path()) != 0) goto fail;
     if (chmod(lmw_legacy_temp_path(), lmw_legacy_target_mode()) != 0) goto fail;
+    if (had_old && !lmw_save_proof()) goto fail;
     if (had_old && rename(lmw_legacy_target_path(), lmw_legacy_backup_path()) != 0) goto fail;
     if (rename(lmw_legacy_temp_path(), lmw_legacy_target_path()) != 0) goto restore;
     sync();
@@ -705,6 +735,7 @@ static int lmw_legacy_stage(const char *verified_apk) {
 restore:
     if (had_old) rename(lmw_legacy_backup_path(), lmw_legacy_target_path());
 fail:
+    lmw_clear_proof();
     unlink(LMW_LEGACY_TMP_APK);
     return 0;
 }
@@ -713,6 +744,7 @@ static int lmw_legacy_rollback(void) {
     if (access(lmw_legacy_backup_path(), F_OK) != 0) return 1;
     if (unlink(lmw_legacy_target_path()) != 0 && errno != ENOENT) return 0;
     if (rename(lmw_legacy_backup_path(), lmw_legacy_target_path()) != 0) return 0;
+    lmw_clear_proof();
     sync();
     return 1;
 }
@@ -721,7 +753,7 @@ static int lmw_legacy_rollback(void) {
 // Runs at REAL daemon startup (see lmw_startup_reconcile in main) so a leftover
 // `.lmw-backup` from a completed legacy stage is healed BEFORE any remote OTA,
 // not only lazily inside the next update transaction. `package_installed` is the
-// device-observed adoption fact (the caller queries `pm path`); the simulator
+// device-observed adoption fact (digest, manifest and PM readback); the simulator
 // injects it. Performs exactly the one action the pure decider selects and
 // returns it. On RECONCILE_NONE nothing is touched (no unconditional delete of
 // unknown-good data). A failed rename/commit leaves state unchanged and returns
@@ -737,11 +769,13 @@ static lmw_reconcile_action lmw_legacy_reconcile_run(int package_installed) {
             // Adoption proven → delete the stale backup (version_verified=1).
             if (!lmw_legacy_commit_verified(lmw_legacy_backup_path(), 1))
                 return RECONCILE_NONE;
+            lmw_clear_proof();
             sync();
             return RECONCILE_COMMIT_BACKUP;
         case RECONCILE_RESTORE_ORPHAN:
             if (rename(lmw_legacy_backup_path(), lmw_legacy_target_path()) != 0)
                 return RECONCILE_NONE;
+            lmw_clear_proof();
             sync();
             return RECONCILE_RESTORE_ORPHAN;
         case RECONCILE_NONE:
@@ -1140,25 +1174,51 @@ static int lmw_capture_cmd(const char *cmd, char *out, size_t outsz) {
     return status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-// §field-and-b2b90f28f7 (adoption proof, device side). Ask PackageManager for the
-// ACTIVE codePath(s) of our package and return 1 iff one is EXACTLY the legacy
-// target the stage placed. The command is a compile-time constant (no request
-// bytes; same guarantee as lmw_pm_install). A failed/empty `pm path` (pm missing,
-// package unknown, box mid-boot) yields "not adopted" → the caller retains the
-// backup rather than deleting possibly-good rollback data.
-static int lmw_legacy_package_adopted(void) {
+#include "lmw_apk_manifest.h"
+
+// Read the entire package dump so a second, conflicting version cannot be
+// hidden beyond the end of a capture buffer. API19 may append targetSdk=...
+static int lmw_verify_apk_version(void) {
+    lmw_apk_version version;
     char out[4096];
-    if (!lmw_capture_cmd("pm path " LMW_PKG " 2>/dev/null", out, sizeof(out)))
+    if (!lmw_apk_manifest_version(lmw_legacy_target_path(), &version) ||
+        !lmw_capture_cmd("pm path " LMW_PKG " 2>/dev/null", out, sizeof(out)) ||
+        !lmw_pm_path_names_target(out, lmw_legacy_target_path()))
         return 0;
-    return lmw_pm_path_names_target(out, lmw_legacy_target_path());
+    FILE *p = popen("dumpsys package " LMW_PKG " 2>/dev/null", "r");
+    if (!p) return 0;
+    char code[32];
+    snprintf(code, sizeof(code), "%u", (unsigned)version.code);
+    int seen_code = 0, seen_name = 0, valid = 1;
+    while (fgets(out, sizeof(out), p)) {
+        if (!strchr(out, '\n') && !feof(p)) valid = 0;
+        char *line = out + strspn(out, " \t");
+        lmw_chomp(line);
+        if (lmw_starts_with(line, "versionCode=")) {
+            char *value = line + strlen("versionCode=");
+            value[strcspn(value, " \t")] = 0;
+            if (seen_code || strcmp(value, code)) valid = 0;
+            seen_code = 1;
+        } else if (lmw_starts_with(line, "versionName=")) {
+            if (seen_name || strcmp(line + strlen("versionName="), version.name)) valid = 0;
+            seen_name = 1;
+        }
+    }
+    if (ferror(p)) valid = 0;
+    return pclose(p) == 0 && valid && seen_code && seen_name;
+}
+
+static int lmw_legacy_package_adopted(void) {
+    // Check bytes last, after the external PM queries have completed.
+    return lmw_verify_apk_version() && lmw_matches_proof();
 }
 
 // §field-and-b2b90f28f7 (production post-boot reconcile entrypoint). Runs ONCE at
 // real daemon startup — before the socket is bound and before any remote OTA — so
 // a leftover `.lmw-backup` from a completed legacy stage is healed at a genuine
 // production boot, not lazily inside the next update transaction (the historical
-// gap that fail-closed the SECOND legacy OTA). Adoption is proven by `pm path`
-// naming our exact target (NOT mere package presence); an unproven/unknown state
+// gap that fail-closed the SECOND legacy OTA). Adoption requires a matching
+// staged digest, PM path and manifest version. An unproven/unknown state
 // keeps the backup. Best-effort and idempotent: logs to the durable restart log
 // and never blocks bringing the socket up.
 static void lmw_startup_reconcile(void) {
@@ -1826,6 +1886,12 @@ int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "-probe-socket") == 0) {
         return lmw_probe_socket_client(argv[2]);
     }
+    // USB setup separately compares the upload to the fixed slot with cmp.
+    if (argc == 2 && strcmp(argv[1], "-verify-apk") == 0) {
+        if (geteuid() != 0 || !lmw_verify_apk_version()) return 1;
+        puts("verified");
+        return 0;
+    }
 
     // Dispatch on the pure CLI-mode policy (host-tested): this is the SINGLE place
     // that decides root requirement and proves — by construction — that NO cli mode
@@ -1872,7 +1938,7 @@ int main(int argc, char **argv) {
 
     // §field-and-b2b90f28f7: heal a leftover legacy `.lmw-backup` at THIS real
     // production startup (root-verified above), before binding the socket or
-    // accepting any OTA. Commits a stale backup ONLY once `pm path` proves the
+    // accepting any OTA. Commits a stale backup ONLY once digest and PM prove the
     // staged APK was adopted; an unproven state keeps the rollback copy. This is
     // the production entrypoint that makes a second consecutive legacy OTA succeed
     // instead of fail-closing on the stale backup. Reached only for serve modes

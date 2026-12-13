@@ -138,7 +138,7 @@ class CacheCleanupResult {
         mode: _str(m['mode']),
         reason: _str(m['reason']),
         expectedPushId: m['expected_push_id']?.toString(),
-        observedPushId: m['observed_push_id']?.toString(),
+        observedPushId: m['observed_push_id'] is String ? m['observed_push_id'] as String : null,
         deleted: _rows(m['deleted']).map(CacheDeleted.fromMap).toList(),
         skipped: _rows(m['skipped']).map(CacheSkipped.fromMap).toList(),
         failed: _rows(m['failed']).map(CacheFailed.fromMap).toList(),
@@ -243,6 +243,12 @@ class CacheOperation {
   final bool dryRun;
   final String operationFingerprint;
 
+  // Retry is bound to the submitted request, even when no result arrived.
+  final String mode;
+  final List<String>? itemIds;
+  final String? expectedPushId;
+  final String reason;
+
   final CacheOpStatus status;
 
   /// 下发时刻(ms), 用于超时判定.
@@ -268,6 +274,10 @@ class CacheOperation {
     required this.startedAtMs,
     this.dryRun = false,
     this.operationFingerprint = '',
+    this.mode = 'unreferenced',
+    this.itemIds,
+    this.expectedPushId,
+    this.reason = 'manual',
     this.settledAtMs = 0,
     this.result,
     this.inventory,
@@ -295,6 +305,7 @@ class CacheOperation {
         deviceId: deviceId,
         kind: kind,
         dryRun: dryRun,
+        mode: mode, itemIds: itemIds, expectedPushId: expectedPushId, reason: reason,
         operationFingerprint: operationFingerprint,
         startedAtMs: startedAtMs,
         status: status ?? this.status,
@@ -355,6 +366,10 @@ class CacheOpsReducer {
     required String deviceId,
     required bool dryRun,
     String operationFingerprint = '',
+    String mode = 'unreferenced',
+    List<String>? itemIds,
+    String? expectedPushId,
+    String reason = 'manual',
     required int nowMs,
     bool supported = true,
     bool online = true,
@@ -378,6 +393,7 @@ class CacheOpsReducer {
       deviceId: deviceId,
       kind: 'cleanup',
       dryRun: dryRun,
+      mode: mode, itemIds: itemIds, expectedPushId: expectedPushId, reason: reason,
       operationFingerprint: operationFingerprint,
       status: status,
       startedAtMs: nowMs,

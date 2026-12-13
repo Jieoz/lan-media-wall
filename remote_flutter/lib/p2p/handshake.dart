@@ -16,7 +16,7 @@ class HandshakeSession {
     this.startIndex = 0,
     this.seekMs = 0,
     this.bufferMs = 2000,
-  }) : targets = Set.unmodifiable(targets);
+  }) : _targets = Set.of(targets);
 
   /// = 本次 prepare 的 msg_id（§9.1 v1.1：会话关联键）。
   final String prepareId;
@@ -25,7 +25,13 @@ class HandshakeSession {
   final String pushId;
 
   /// 目标被控端 device_id 集合。
-  final Set<String> targets;
+  final Set<String> _targets;
+  Set<String> get targets => Set.unmodifiable(_targets);
+
+  void _removeTargets(Set<String> removed) {
+    _targets.removeAll(removed);
+    _ready.removeAll(removed);
+  }
   final int startIndex;
   final int seekMs;
 
@@ -39,7 +45,7 @@ class HandshakeSession {
   bool get fired => _fired;
 
   /// 已就绪是否覆盖全部目标。
-  bool get complete => _ready.containsAll(targets) && targets.isNotEmpty;
+  bool get complete => _ready.containsAll(_targets) && _targets.isNotEmpty;
 
   /// 记录一条 `ready`。返回是否“因此刚好收齐”（用于触发 play_at）。
   /// 仅接受属于本会话目标、且 prepareId 匹配（缺失则放行，§9.1 向后兼容）的 ready。
@@ -51,7 +57,7 @@ class HandshakeSession {
     if (prepareId != null && prepareId.isNotEmpty && prepareId != this.prepareId) {
       return false;
     }
-    if (!targets.contains(deviceId)) return false;
+    if (!_targets.contains(deviceId)) return false;
     if (!ready) return false;
     final wasComplete = complete;
     _ready.add(deviceId);
@@ -221,12 +227,9 @@ class HandshakeOrchestrator {
   }
 
   void cancelForTargets(Set<String> targets) {
-    final ids = _sessions.entries
-        .where((entry) => entry.value.targets.any(targets.contains))
-        .map((entry) => entry.key)
-        .toList();
-    for (final id in ids) {
-      cancel(id);
+    for (final session in _sessions.values.toList()) {
+      session._removeTargets(targets);
+      if (session._targets.isEmpty) cancel(session.prepareId);
     }
   }
 

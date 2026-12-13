@@ -71,6 +71,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() => _portError = null);
     try {
       await s.updateSettings(
+        forceReconnect: true,
         connectionMode: _mode,
         host: _host.text,
         port: port,

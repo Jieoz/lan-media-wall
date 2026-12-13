@@ -592,16 +592,18 @@ class _OrchestrationPaneState extends State<OrchestrationPane> {
   /// 「命令已发送，等待设备确认」,绝不在 ACK 前声称 已清空/已停止。
   Future<void> _doClearRemote(WallState state) async {
     final groupId = _groupId;
-    if (groupId == null) return;
+    final deviceId = _deviceId;
+    if (groupId == null || groupId.trim().isEmpty ||
+        (deviceId != null && deviceId.trim().isEmpty)) return;
     // 精确目标与已知在线台数(单台入口锁定该台;整组入口数在线成员)。
     final String targetLabel;
     final int onlineCount;
-    if (_deviceId != null) {
+    if (deviceId != null) {
       final d = state.wallDevices
-          .where((item) => item.deviceId == _deviceId)
+          .where((item) => item.deviceId == deviceId)
           .firstOrNull;
       final name = d == null || d.deviceName.isEmpty
-          ? (_deviceId ?? '')
+          ? deviceId
           : d.deviceName;
       targetLabel = '该设备「$name」';
       onlineCount = (d?.status?.online == true) ? 1 : 0;
@@ -634,7 +636,14 @@ class _OrchestrationPaneState extends State<OrchestrationPane> {
         ],
       ),
     );
-    if (confirmed != true) return;
+    if (!mounted || confirmed != true) return;
+    // A wall refresh can clear the dropdown while the dialog is open.
+    if (state != context.read<WallState>() || groupId != _groupId ||
+        deviceId != _deviceId || (deviceId != null &&
+            state.deviceById(deviceId)?.online != true)) {
+      _toast('目标已变化或离线，请重新确认清空范围');
+      return;
+    }
     try {
       state.sendPlaylist(
         playlistId: _draft.playlistId ?? _newPlaylistId(),
@@ -643,7 +652,7 @@ class _OrchestrationPaneState extends State<OrchestrationPane> {
         loopMode: _draft.loopMode,
         items: const [],
         mode: 'replace',
-        deviceId: _deviceId,
+        deviceId: deviceId,
       );
       _toast(sentAwaitingAck('$confirmLabel(缓存文件保留)'));
     } catch (e) {

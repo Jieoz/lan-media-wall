@@ -106,11 +106,15 @@ class Config:
         return os.environ.get("LMW_PSK", self.raw["psk"])
 
     @property
+    def broker_port(self) -> int:
+        b = self.raw["broker"]
+        return int(b.get("wss_port", 8771) if b.get("use_wss") else b.get("port", 8770))
+
+    @property
     def broker_url(self) -> str:
         b = self.raw["broker"]
-        if b.get("use_wss"):
-            return f"wss://{b['host']}:{b.get('wss_port', 8771)}"
-        return f"ws://{b['host']}:{b.get('port', 8770)}"
+        scheme = "wss" if b.get("use_wss") else "ws"
+        return f"{scheme}://{b['host']}:{self.broker_port}"
 
     @property
     def auth_mode(self) -> str:
@@ -202,6 +206,8 @@ def apply_state_transport(cfg: Config, state: "PersistentState") -> None:
             broker["port"] = state.broker_port
         if state.use_wss is not None:
             broker["use_wss"] = state.use_wss
+        if broker.get("use_wss") and state.broker_port is not None:
+            broker["wss_port"] = state.broker_port
         topo = cfg.raw.setdefault("topology", {})
         topo["auto"] = False
     psk = state.psk_override
@@ -258,6 +264,11 @@ def apply_pairing(cfg: Config, overlay: Dict[str, Any]) -> Config:
     Lets a `lmw://pair?...` string (§15) override broker host/port/wss, psk,
     auth_mode, and device group/name without editing config.yaml."""
     cfg.raw = _deep_merge(cfg.raw, overlay)
+    endpoint = overlay.get("broker", {})
+    if endpoint.get("host"):
+        cfg.raw.setdefault("topology", {})["auto"] = False
+    if "port" in endpoint and cfg.raw["broker"].get("use_wss"):
+        cfg.raw["broker"]["wss_port"] = endpoint["port"]
     return cfg
 
 

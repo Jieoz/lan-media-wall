@@ -33,12 +33,15 @@ REM Require exactly one attached device (this bat targets a single box).
 REM Read actual target APK metadata. aapt is required; never infer target version.
 set "TARGET_PKG="
 set "TARGET_VC="
-for /f "tokens=2,4 delims='" %%P in ('aapt dump badging "%APK%" 2^>nul ^| findstr /B /C:"package:"') do (
+set "TARGET_VN="
+for /f "tokens=2,4,6 delims='" %%P in ('aapt dump badging "%APK%" 2^>nul ^| findstr /B /C:"package:"') do (
   set "TARGET_PKG=%%P"
   set "TARGET_VC=%%Q"
+  set "TARGET_VN=%%R"
 )
 if not "%TARGET_PKG%"=="%PKG%" exit /b 2
 if not defined TARGET_VC exit /b 2
+if not defined TARGET_VN exit /b 2
 echo(%TARGET_VC%| findstr /R /X "[0-9][0-9]*" >nul || exit /b 2
 set "SERIAL="
 for /f "skip=1 tokens=1,2" %%A in ('adb devices') do (
@@ -88,8 +91,10 @@ REM let PM settle
 ping -n 4 127.0.0.1 >nul
 
 set "AFTER_VC="
-for /f "tokens=2 delims==" %%V in ('adb -s %SERIAL% shell "dumpsys package %PKG% ^| grep versionCode=" 2^>nul') do (
-  if not defined AFTER_VC for /f "tokens=1" %%W in ("%%V") do set "AFTER_VC=%%W"
+set "AFTER_VN="
+for /f "tokens=1,2 delims== " %%V in ('adb -s %SERIAL% shell dumpsys package %PKG% 2^>nul') do (
+  if "%%V"=="versionCode" set "AFTER_VC=%%W"
+  if "%%V"=="versionName" set "AFTER_VN=%%W"
 )
 set "AFTER_UP="
 for /f "tokens=1" %%U in ('adb -s %SERIAL% shell cat /proc/uptime 2^>nul') do if not defined AFTER_UP set "AFTER_UP=%%U"
@@ -108,6 +113,7 @@ if "%BEFORE_VC%"=="%AFTER_VC%" (
   set "OK=0"
 )
 if not "%AFTER_VC%"=="%TARGET_VC%" set "OK=0"
+if not "%AFTER_VN%"=="%TARGET_VN%" set "OK=0"
 if not defined BEFORE_VC set "OK=0"
 if not defined AFTER_VC set "OK=0"
 if not defined BEFORE_UP set "OK=0"
@@ -120,11 +126,11 @@ REM Uptime is a float; compare the integer seconds. A reboot resets it toward 0.
 for /f "tokens=1 delims=." %%A in ("%BEFORE_UP%") do set "B=%%A"
 for /f "tokens=1 delims=." %%A in ("%AFTER_UP%") do set "A=%%A"
 if defined A if defined B (
-  if !A! LSS !B! (
-    echo   FAIL: uptime went backwards (%B% -^> %A%) - a reboot happened!
+  if !A! LEQ !B! (
+    echo   FAIL: uptime did not advance ^(%B% -^> %A%^)
     set "OK=0"
   ) else (
-    echo   PASS: no reboot (uptime advanced %B% -^> %A%)
+    echo   PASS: no reboot ^(uptime advanced %B% -^> %A%^)
   )
 )
 

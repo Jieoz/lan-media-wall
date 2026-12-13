@@ -28,7 +28,6 @@ class Settings(context: Context) {
     // §7: single plain store for both config and (LAN-only) secrets. Kept as a
     // named alias so the secret accessors below read as "this is the secret bag".
     private val securePrefs: SharedPreferences get() = prefs
-    private val transportLock = Any()
 
     val deviceId: String
         get() {
@@ -302,8 +301,9 @@ class Settings(context: Context) {
      * connects*, not *who it is* or *what it cached*. Key material is cleared too
      * so a re-pair starts clean (a fresh QR scan re-establishes it).
      */
-    fun resetConnection() {
+    fun resetConnection(): Unit = synchronized(transportLock) {
         prefs.edit()
+            .putLong(KEY_TRANSPORT_REVISION, prefs.getLong(KEY_TRANSPORT_REVISION, 0L) + 1L)
             .remove(KEY_CONFIGURED)
             .remove(KEY_BROKER_HOST)
             .remove(KEY_TRANSPORT_INTENT)
@@ -318,6 +318,8 @@ class Settings(context: Context) {
     }
 
     companion object {
+        // The Activity and Service use separate Settings instances over one store.
+        private val transportLock = Any()
         private const val PREFS = "lmw_settings"
 
         private const val KEY_DEVICE_ID = "device_id"

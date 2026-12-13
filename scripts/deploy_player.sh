@@ -16,7 +16,7 @@
 #   2. push the APK to /data/app/<pkg>-1.apk
 #   3. chmod 644 so PackageManager can read it at scan time
 #   4. reboot; wait for the box to come back
-#   5. verify the package is now installed (pm list packages) + report version
+#   5. verify the installed package, versionCode and versionName against the APK
 #
 # It loops over every attached device (or an explicit serial list) and prints a
 # per-device PASS/FAIL summary at the end. Nothing here is destructive to the
@@ -35,7 +35,7 @@
 #   BOOT_TIMEOUT   seconds to wait for a device to finish rebooting (default 180)
 #   SKIP_REBOOT=1  push + chmod only, don't reboot/verify (for staging)
 #
-# REQUIREMENTS: adb on PATH. Boxes must allow `adb root` (these do by default).
+# REQUIREMENTS: adb and aapt on PATH. Boxes must allow `adb root`.
 #
 # NOTE: not run in CI (no real hardware in the container). Pure shell; lint with
 #   `shellcheck scripts/deploy_player.sh` before shipping changes.
@@ -64,6 +64,13 @@ case "$1" in -h|--help) usage 0 ;; esac
 APK="$1"; shift
 if [ ! -f "$APK" ]; then err "APK not found: $APK"; exit 1; fi
 command -v adb >/dev/null 2>&1 || { err "adb not on PATH"; exit 1; }
+metadata="$(aapt dump badging "$APK")" || { err "cannot read target APK with aapt"; exit 1; }
+target_pkg="$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<<"$metadata")"
+target_vc="$(sed -n "s/^package:.* versionCode='\([0-9]*\)'.*/\1/p" <<<"$metadata")"
+target_vn="$(sed -n "s/^package:.* versionName='\([^']*\)'.*/\1/p" <<<"$metadata")"
+if [[ "$target_pkg" != "$PKG" || ! "$target_vc" =~ ^[1-9][0-9]*$ || -z "$target_vn" ]]; then
+    err "invalid target APK metadata for $PKG"; exit 1
+fi
 
 # Explicit serials if given, else every attached 'device' (not 'offline'/etc).
 if [ $# -gt 0 ]; then
@@ -112,12 +119,7 @@ wait_boot() {
 
 # Is our package installed on this device?
 is_installed() {
-    adbd "$1" shell pm list packages 2>/dev/null | tr -d '\r' | grep -q "package:${PKG}$"
-}
-
-installed_version() {
-    adbd "$1" shell dumpsys package "$PKG" 2>/dev/null \
-        | tr -d '\r' | awk -F= '/versionName=/{print $2; exit}'
+    adbd "$1" shell pm list packages 2>/dev/null | tr -d '\r' | grep -Fx "package:${PKG}" >/dev/null
 }
 
 # Deploy to one device. Echoes nothing; sets global RESULT.
@@ -138,7 +140,7 @@ deploy_one() {
         warn "[$s] chmod failed (continuing; scan may still work)"
 
     if [ "$SKIP_REBOOT" = "1" ]; then
-        RESULT="OK: pushed (reboot/verify skipped)"; return 0
+        RESULT="STAGED: pushed (reboot/verify skipped)"; return 0
     fi
 
     info "[$s] rebooting to let the package scanner adopt the APK"
@@ -150,8 +152,14 @@ deploy_one() {
     # Give the package scanner a moment after boot_completed.
     sleep 5
     if is_installed "$s"; then
-        local ver; ver="$(installed_version "$s")"
-        RESULT="OK: installed ${PKG} ${ver:-(version?)}"; return 0
+        local dump code ver
+        dump="$(adbd "$s" shell dumpsys package "$PKG" | tr -d '\r')" || dump=''
+        code="$(awk '/^[[:space:]]*versionCode=/ {sub(/^versionCode=/,"",$1); print $1}' <<<"$dump")"
+        ver="$(sed -n 's/^[[:space:]]*versionName=//p' <<<"$dump")"
+        if [[ "$code" != "$target_vc" || "$ver" != "$target_vn" ]]; then
+            RESULT="FAIL: expected $target_vn ($target_vc), installed ${ver:-unknown} (${code:-unknown})"; return 1
+        fi
+        RESULT="OK: installed ${PKG} $ver ($code)"; return 0
     fi
     RESULT="FAIL: package not present after reboot"; return 1
 }

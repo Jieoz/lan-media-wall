@@ -145,10 +145,18 @@ class ClientConn:
         self.auth_fails = 0
         # When a thumb_meta arrives, the next binary frame is its payload.
         self.pending_thumb: Optional[dict] = None
+        self.sync_session_id: Optional[str] = None
+        self.group_epoch = object()
+        self.config_revisions: Dict[str, int] = {}
         self._send_lock = asyncio.Lock()
 
     async def send_env(self, env: dict) -> None:
         async with self._send_lock:
+            # A stop, reconnect or newer prepare can win while this send is
+            # queued, even after the ready barrier has already been retired.
+            if (env['type'] in ('prepare', 'play_at') and
+                    env['payload'].get('sync_session_id') != self.sync_session_id):
+                return
             await self.ws.send(envelope.dumps(env))
 
     async def send_raw(self, data) -> None:
@@ -345,6 +353,8 @@ class Hub:
     async def _cleanup(self, conn: ClientConn) -> None:
         if conn.role == "player" and conn.ident:
             if self.players.get(conn.ident) is conn:
+                conn.sync_session_id = None
+                self.sync.disconnect(conn.ident)
                 self.players.pop(conn.ident, None)
                 self.reg.set_offline(conn.ident)
                 self.mark_wall_dirty()
@@ -463,6 +473,10 @@ class Hub:
             conn.role = "player"
             conn.ident = device_id
             conn.addr = f"player:{device_id}"
+            previous = self.players.get(device_id)
+            if previous is not None:
+                previous.sync_session_id = None
+                self.sync.disconnect(device_id)
             self.players[device_id] = conn
             welcome = self.make_env("welcome", {
                 "assigned": True,
@@ -496,9 +510,11 @@ class Hub:
         # unknown role: ignore.
 
     async def _on_status(self, conn: ClientConn, env: dict) -> None:
-        if conn.role != "player":
+        if conn.role != "player" or not conn.ident or self.players.get(conn.ident) is not conn:
             return
         self.reg.update_status(conn.ident, env["payload"])
+        if not self._visual_member(conn.ident):
+            self._cancel_sync({conn.ident})
         self.mark_wall_dirty()
 
     async def _on_update_status(self, conn: ClientConn, env: dict) -> None:
@@ -530,6 +546,33 @@ class Hub:
         await conn.send_env(ack)
 
     # ---- three-phase handshake (§9) -------------------------------------
+    def _visual_member(self, device_id: str) -> bool:
+        dev = self.reg.get(device_id)
+        # Legacy status has no runtime_mode (§6.3c).
+        return (dev is not None and dev.online and
+                dev.last_status.get('runtime_mode') not in ('music', 'standby'))
+
+    def _cancel_sync(self, members: Set[str]) -> None:
+        self.sync.cancel_members(members)
+        for device_id in members:
+            player = self.players.get(device_id)
+            if player is not None:
+                player.sync_session_id = None
+
+    def _cancel_target_sync(self, to: str, playlist: Optional[dict] = None) -> None:
+        targets = router.resolve_player_targets(to, self.reg, self.players)
+        members = {player.ident for player in targets if player.ident}
+        # §6.3b: prepare can arrive before its own nonempty replacement.
+        if playlist and playlist.get('items') and playlist.get('push_id'):
+            for player in targets:
+                session_id = getattr(player, 'sync_session_id', None)
+                session = self.sync.get(session_id) if session_id else None
+                if (session and session.push_id == playlist['push_id'] and
+                        session.group_id == playlist.get('group_id') and
+                        session.playlist_id == playlist.get('playlist_id')):
+                    members.discard(player.ident)
+        self._cancel_sync(members)
+
     async def _on_prepare(self, conn: ClientConn, env: dict) -> None:
         if conn.role != "controller":
             return
@@ -546,14 +589,13 @@ class Hub:
         if kind == "group" and ident != group_id:
             return
         target_device = ident if kind == "player" else p.get("device_id")
-        if target_device:
-            dev = self.reg.get(target_device)
-            online = self.players.get(target_device) is not None
-            members = {target_device} if (dev is not None and online) else set()
-        else:
-            members = set(self.reg.members(group_id, online_only=True)) & set(self.players)
+        members = {device for device in self.reg.members(group_id, online_only=True)
+                   if (not target_device or device == target_device)
+                   and device in self.players and self._visual_member(device)}
         if not members:
             return
+        for device in members:
+            self.players[device].sync_session_id = env['msg_id']
         # group sync mode: default true unless explicitly false in meta.
         meta = next((g for g in self.reg.groups_snapshot()
                      if g["group_id"] == group_id), None)
@@ -565,6 +607,7 @@ class Hub:
 
         if not sync_flag:
             # sync=false -> play immediately on each member, no handshake.
+            self.sync.cancel_members(members)
             await self._emit_play_at(group_id, playlist_id, start_index,
                                      seek_ms, clock.server_time_ms(),
                                      list(members), push_id,
@@ -579,10 +622,9 @@ class Hub:
         timeout_ms = (self.cfg.get("prefetch_barrier_timeout_ms")
                       if barrier else None)
         # Fan the prepare out to members and open a ready-collection session.
-        self.sync.start(env["msg_id"], group_id, playlist_id, members,
-                        push_id=push_id,
-                        start_index=start_index, seek_ms=seek_ms,
-                        timeout_ms=timeout_ms)
+        session = self.sync.start(
+            env["msg_id"], group_id, playlist_id, members, push_id=push_id,
+            start_index=start_index, seek_ms=seek_ms, timeout_ms=timeout_ms)
         # §9.4b 单台推送：只 fan 给这一台（player:<id>），不广播整组。
         to = f"player:{target_device}" if target_device else f"group:{group_id}"
         # Session identity is broker-owned and optional for old Players. New
@@ -592,7 +634,13 @@ class Hub:
         prepare_payload["prepare_id"] = env["msg_id"]
         prepare_payload["sync_session_id"] = env["msg_id"]
         fwd = self.make_env("prepare", prepare_payload, to)
-        await self.fanout_players(to, fwd)
+        for device in sorted(members):
+            if session.done or device not in session.expected:
+                continue
+            try:
+                await self.players[device].send_env(fwd)
+            except Exception:
+                pass
 
     async def _on_ready(self, conn: ClientConn, env: dict) -> None:
         if conn.role != "player":
@@ -602,7 +650,7 @@ class Hub:
         # field, owns the source device. This prevents a valid player from
         # claiming another player's registry/group when reporting readiness.
         device_id = conn.ident
-        if not device_id:
+        if not device_id or self.players.get(device_id) is not conn:
             return
         dev = self.reg.get(device_id)
         group_id = dev.group_id if dev else None
@@ -636,7 +684,9 @@ class Hub:
         if targets:
             for device_id in targets:
                 conn = self.players.get(device_id)
-                if conn is None:
+                dev = self.reg.get(device_id)
+                if (conn is None or conn.sync_session_id != sync_session_id or
+                        dev is None or dev.group_id != group_id or not self._visual_member(device_id)):
                     continue
                 env = self.make_env("play_at", payload, f"player:{device_id}")
                 try:
@@ -646,12 +696,15 @@ class Hub:
 
 
     async def check_sync_timeouts(self) -> None:
-        """Called periodically: fire play_at for sessions past their 2s
-        deadline using whoever is ready (§9.2).
+        """Start the ready subset at timeout, or earlier if removing a
+        participant left all remaining members ready (§9.2).
 
         Zero-ready is a hard no-op, including sessions nobody prepared.
         """
         for session in self.sync.expired_sessions():
+            # Fan-out for an earlier session may have yielded to a ready or stop.
+            if session.done or self.sync.get(session.session_id) is not session:
+                continue
             ready = session.ready_members()
             play_at = self.sync.complete(session)
             if not ready:
@@ -687,10 +740,13 @@ class Hub:
         to = self._player_address(env)
         if to is None:
             return
+        kind, ident = router.parse_addr(to)
         group_id = p.get("group_id")
-        if group_id:
-            if p.get("mode", "replace") == "replace":
-                self.sync.cancel_group(group_id)
+        if kind == 'group' and group_id and ident != group_id:
+            return
+        if p.get("mode") != "append":
+            self._cancel_target_sync(to, p)
+        if group_id and kind != 'player':
             self.reg.set_group_meta(
                 group_id,
                 playlist_id=p.get("playlist_id"),
@@ -707,6 +763,8 @@ class Hub:
         to = self._player_address(env)
         if to is None:
             return
+        if env['type'] == 'stop':
+            self._cancel_target_sync(to)
         fwd = self.make_env(env["type"], env["payload"], to)
         await self.fanout_players(to, fwd)
 
@@ -717,11 +775,15 @@ class Hub:
         device_id = p.get("device_id")
         group_id = p.get("group_id")
         if device_id and group_id:
+            dev = self.reg.get(device_id)
+            if dev and dev.group_id != group_id:
+                self._cancel_sync({device_id})
             self.reg.assign_group(device_id, group_id)
             self.mark_wall_dirty()
             # Inform the player of its new group.
             target = self.players.get(device_id)
             if target is not None:
+                target.group_epoch = object()
                 fwd = self.make_env("assign_group", p, f"player:{device_id}")
                 try:
                     await target.send_env(fwd)
@@ -729,13 +791,25 @@ class Hub:
                     pass
 
     # ---- device config + group management (§18/§19) ---------------------
+    def _apply_registry_fields(self, device_id: str, fields: dict) -> None:
+        dev = self.reg.get(device_id)
+        if dev is None:
+            return
+        name, group = fields.get('device_name'), fields.get('group_id')
+        renamed = bool(name and name != dev.device_name)
+        if renamed:
+            dev.device_name = name
+        if group and group != dev.group_id:
+            self._cancel_sync({device_id})
+            self.reg.assign_group(device_id, group)
+        elif renamed:
+            self.reg.save()
+        else:
+            return
+        self.mark_wall_dirty()
+
     async def _on_configure_device(self, conn: ClientConn, env: dict) -> None:
-        """§19: unified per-device config. Persists device_name/group_id in the
-        registry and forwards the FULL payload to the target player so it can
-        apply local prefs (volume/muted) and optional transport fields
-        (broker_host/port/use_wss/psk). group_id here is equivalent to
-        assign_group. Broker does not rewrite its own listen endpoint from
-        player transport fields — those are player-local only."""
+        """Forward §19 commands intact. Only a safe patch can change registry fields."""
         if conn.role != "controller":
             return
         p = env["payload"]
@@ -743,12 +817,14 @@ class Hub:
         if not device_id:
             return
         target = self.players.get(device_id)
+        request_id = str(p.get("request_id") or "")
+        safe_patch = env['type'] == 'configure_device'
         if target is not None:
             # Entries in players are expected to be authenticated registrations;
             # never fall back to a routing-table alias for correlation identity.
             if not target.ident:
                 return
-            request_id = str(p.get("request_id") or "")
+
             # Old controllers omitted request_id. Preserve that wire contract
             # without broadcasting the result: serialize one legacy request per
             # target Player under an internal correlation key. Authenticated
@@ -758,7 +834,9 @@ class Hub:
             fingerprint = json.dumps(
                 {"type": env["type"], "payload": p}, sort_keys=True,
                 separators=(",", ":"), ensure_ascii=False)
-            proposed = (conn.ident or "", target_identity, fingerprint)
+            fields = {k: p[k] for k in ('device_name', 'group_id') if safe_patch and p.get(k)}
+            proposed = (conn.ident or "", target_identity, fingerprint, fields,
+                        getattr(target, 'group_epoch', None))
             existing = self._config_req_origin.get(correlation_key)
             if existing is not None and existing != proposed:
                 return
@@ -766,17 +844,9 @@ class Hub:
             self._config_req_origin.move_to_end(correlation_key)
             while len(self._config_req_origin) > self._CONFIG_REQ_ORIGIN_MAX:
                 self._config_req_origin.popitem(last=False)
-        dev = self.reg.get(device_id)
-        if dev is not None:
-            name = p.get("device_name")
-            if name:
-                dev.device_name = name
-            group_id = p.get("group_id")
-            if group_id:
-                self.reg.assign_group(device_id, group_id)
-            else:
-                self.reg.save()
-            self.mark_wall_dirty()
+        # Legacy no-ID safe patches may never produce a terminal result.
+        if safe_patch and not request_id:
+            self._apply_registry_fields(device_id, p)
         # Forward full payload to the player, preserving the original type so
         # transport_configure / rotate_device_key reach their dedicated player
         # handlers (registry side-effects above only apply to configure_device
@@ -798,9 +868,27 @@ class Hub:
         origin = self._config_req_origin.get(correlation_key)
         if origin is None:
             return
-        controller_id, expected_device, _fingerprint = origin
+        controller_id, expected_device, _fingerprint, fields, group_epoch = origin
         if conn.ident != expected_device:
             return
+        self._config_req_origin.pop(correlation_key)
+        applied = payload.get('applied')
+        if (request_id and fields and not payload.get('conflict') and
+                self.players.get(conn.ident) is conn and isinstance(applied, dict)):
+            # Both players report per-field changes, even on partial rejection.
+            # A later explicit assignment wins over an outstanding patch.
+            confirmed = {k: applied[k] for k, value in fields.items()
+                         if applied.get(k) in (value, value.strip())}
+            if group_epoch is not getattr(conn, 'group_epoch', None):
+                confirmed.pop('group_id', None)
+            revision = payload.get('revision')
+            if type(revision) is int:
+                for key in list(confirmed):
+                    if revision <= conn.config_revisions.get(key, -1):
+                        confirmed.pop(key)
+                    else:
+                        conn.config_revisions[key] = revision
+            self._apply_registry_fields(conn.ident, confirmed)
         controller = self.controllers.get(controller_id)
         if controller is None:
             return
@@ -811,7 +899,6 @@ class Hub:
                 f"controller:{controller_id}"))
         except Exception:
             return
-        self._config_req_origin.pop(correlation_key, None)
 
     async def _on_create_group(self, conn: ClientConn, env: dict) -> None:
         """§18.1: create an empty group (idempotent)."""
@@ -846,6 +933,10 @@ class Hub:
             return
         reassign_to = p.get("reassign_to") or registry_mod.DEFAULT_GROUP
         reassigned = self.reg.delete_group(group_id, reassign_to=reassign_to)
+        self._cancel_sync(set(reassigned))
+        for device_id in reassigned:
+            if device_id in self.players:
+                self.players[device_id].group_epoch = object()
         # Notify each affected player of its new group.
         for device_id in reassigned:
             target = self.players.get(device_id)
@@ -976,8 +1067,12 @@ class Hub:
         controller = self.controllers.get(controller_id)
         if controller is None:
             return
-        await controller.send_env(self.make_env(env["type"], payload,
-                                                f"controller:{controller_id}"))
+        fwd = self.make_env(env["type"], payload, f"controller:{controller_id}")
+        try:
+            await controller.send_env(fwd)
+        except Exception:
+            # Controller delivery failure must not end the player's read loop.
+            return
 
     @staticmethod
     def _cleanup_fingerprint(payload: dict) -> str:

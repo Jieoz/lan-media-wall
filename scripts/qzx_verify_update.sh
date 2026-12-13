@@ -28,7 +28,7 @@
 # ENV OVERRIDES:
 #   PKG   package under test (default com.jieoz.lanmediawall.player)
 #
-set -u
+set -uo pipefail
 
 PKG="${PKG:-com.jieoz.lanmediawall.player}"
 STAGE="/data/local/tmp/lmw_update_staged.apk"   # matches LMW_STAGED_APK in the daemon
@@ -44,7 +44,8 @@ command -v aapt >/dev/null || { echo "aapt required for target metadata" >&2; ex
 metadata="$(aapt dump badging "$APK")" || exit 2
 target_pkg="$(printf '%s\n' "$metadata" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
 target_vc="$(printf '%s\n' "$metadata" | sed -n "s/^package:.* versionCode='\([0-9]*\)'.*/\1/p")"
-[ "$target_pkg" = "$PKG" ] && [[ "$target_vc" =~ ^[0-9]+$ ]] || { echo "invalid target APK metadata" >&2; exit 2; }
+target_vn="$(sed -n "s/^package:.* versionName='\([^']*\)'.*/\1/p" <<<"$metadata")"
+[[ "$target_pkg" = "$PKG" && "$target_vc" =~ ^[1-9][0-9]*$ && -n "$target_vn" ]] || { echo "invalid target APK metadata" >&2; exit 2; }
 
 # Resolve target serials.
 serials="$*"
@@ -58,10 +59,12 @@ if [ -z "$serials" ]; then
   fi
 fi
 
-# versionCode as PackageManager records it (the number that MUST change on success).
-pm_version_code() { # $1 serial
-  adb -s "$1" shell "dumpsys package $PKG | grep versionCode=" 2>/dev/null \
-    | tr -d '\r' | sed -n 's/.*versionCode=\([0-9]*\).*/\1/p' | head -1
+# Keep code and name from one PM snapshot. Reject malformed or ambiguous codes.
+read_pm_version() {
+  local dump
+  dump="$(adb -s "$1" shell dumpsys package "$PKG" 2>/dev/null | tr -d '\r')" || dump=''
+  pm_code="$(awk '/^[[:space:]]*versionCode=/ {sub(/^versionCode=/,"",$1); print $1}' <<<"$dump")"
+  pm_name="$(sed -n 's/^[[:space:]]*versionName=//p' <<<"$dump")"
 }
 
 # Seconds since boot (integer). A reset (new value < old) means a reboot happened.
@@ -75,8 +78,9 @@ for s in $serials; do
   echo "device $s — verifying pm-install-r update of $PKG (no reboot)"
   echo "=============================================================="
 
-  before_vc="$(pm_version_code "$s")"
-  before_up="$(uptime_seconds "$s")"
+  read_pm_version "$s"
+  before_vc="$pm_code"
+  before_up="$(uptime_seconds "$s")" || before_up=''
   echo "  before: versionCode=${before_vc:-<not-installed>} uptime=${before_up}s"
 
   # Reproduce the daemon flow: stage world-readable, then `pm install -r` as root.
@@ -93,21 +97,22 @@ for s in $serials; do
 
   # Let PackageManager settle, then re-measure.
   sleep 3
-  after_vc="$(pm_version_code "$s")"
-  after_up="$(uptime_seconds "$s")"
-  echo "  after:  versionCode=${after_vc:-<gone>} uptime=${after_up}s"
+  read_pm_version "$s"
+  after_vc="$pm_code"
+  after_up="$(uptime_seconds "$s")" || after_up=''
+  echo "  after:  versionCode=${after_vc:-<gone>} versionName=${pm_name:-<gone>} uptime=${after_up}s"
 
   ok=1
   echo "$pm_out" | grep -qx "Success" || { echo "  FAIL: pm did not report Success"; ok=0; }
   if ! [[ "$before_vc" =~ ^[0-9]+$ && "$after_vc" =~ ^[0-9]+$ ]] ||
-      [ "$after_vc" != "$target_vc" ] || [ "$before_vc" = "$after_vc" ]; then
-    echo "  INCONCLUSIVE: version evidence missing, unchanged (reinstall only), or not target=$target_vc"; ok=0
+      [ "$after_vc" != "$target_vc" ] || [ "$pm_name" != "$target_vn" ] || [ "$before_vc" = "$after_vc" ]; then
+    echo "  INCONCLUSIVE: version evidence missing, unchanged (reinstall only), or not target=$target_vn ($target_vc)"; ok=0
   fi
   # Uptime must not have reset (a reboot sets it back near 0 / below the prior value).
   if ! [[ "$after_up" =~ ^[0-9]+$ && "$before_up" =~ ^[0-9]+$ ]]; then
     echo "  INCONCLUSIVE: uptime evidence missing"; ok=0
-  elif [ "$after_up" -lt "$before_up" ]; then
-    echo "  FAIL: uptime went backwards ($before_up -> $after_up) — a reboot happened!"; ok=0
+  elif [ "$after_up" -le "$before_up" ]; then
+    echo "  FAIL: uptime did not advance ($before_up -> $after_up)"; ok=0
   else
     echo "  PASS: no reboot (uptime advanced $before_up -> $after_up)"
   fi

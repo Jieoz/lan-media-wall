@@ -10,6 +10,9 @@ import com.jieoz.lanmediawall.player.sync.ClockSync
 import kotlinx.coroutines.test.*
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -41,8 +44,9 @@ class AndroidAuditServiceRegressionTest {
         override val authMode = AuthMode.REQUIRED
         val sent = mutableListOf<Pair<String, Json>>()
         var onStatus: (() -> Unit)? = null
+        var stops = 0
         override fun start() {}
-        override fun stop() {}
+        override fun stop() { stops++ }
         override fun sendBinary(data: ByteArray) = true
         override fun send(type: String, payload: Json, to: String): String {
             sent.add(type to payload)
@@ -100,6 +104,9 @@ class AndroidAuditServiceRegressionTest {
     private class Backend : VideoBackend {
         val sources = mutableListOf<String>()
         var error: String? = null
+        var decoderState = "ready"
+        var playing = true
+        var plays = 0
         override val backend = PlayerBackend.EXOPLAYER
         override val metrics = BackendMetrics()
         override val lastVideoDecoderName: String? = null
@@ -110,15 +117,15 @@ class AndroidAuditServiceRegressionTest {
         override fun init() {}
         override fun attachSurface(view: android.view.SurfaceView) {}
         override fun detachSurface() {}
-        override fun loadPaused(uri: String, seekMs: Long, loop: Boolean) { sources.add(uri); error = null }
-        override fun loadAndPlay(uri: String, seekMs: Long, loop: Boolean) { sources.add(uri); error = null }
-        override fun play() {}
+        override fun loadPaused(uri: String, seekMs: Long, loop: Boolean) { sources.add(uri); error = null; playing = false }
+        override fun loadAndPlay(uri: String, seekMs: Long, loop: Boolean) { sources.add(uri); error = null; playing = true }
+        override fun play() { plays++; playing = true }
         override fun pause() {}
         override fun stop() {}
         override fun seekTo(ms: Long) {}
         override fun setVolume(volume0to1: Float) {}
         override fun release() {}
-        override fun snapshot() = VideoSnapshot(0, 1000, error == null, if (error == null) "ready" else "error", true, error)
+        override fun snapshot() = VideoSnapshot(0, 1000, playing && error == null, if (error == null) decoderState else "error", true, error)
         fun fail() { error = "decode-failed"; onError?.invoke(error!!) }
     }
     private fun controller(backend: Backend) {
@@ -137,6 +144,309 @@ class AndroidAuditServiceRegressionTest {
     private fun close(s: PlayerService) {
         (get(s, "downloader") as Downloader).stopAndAwait(2000)
         MainActivity::class.java.getDeclaredField("playerController").apply { isAccessible = true }.set(null, null)
+    }
+
+    @Test fun wallOpt_dwellExpiryCannotDeadlockPlaylistClear() = runTest {
+        val (s, _, _) = fixture(this)
+        try {
+            val pl = Playlist.fromJson(Json.parse("""{"playlist_id":"p","push_id":"push","loop_mode":"all","items":[
+                {"item_id":"a","type":"image","url":"unused","duration_ms":500},
+                {"item_id":"b","type":"image","url":"unused","duration_ms":500}]}"""))!!
+            set(s, "playlist", pl)
+            set(s, "playState", "playing")
+            val cls = s.javaClass.declaredClasses.single { it.simpleName == "ActiveCarouselSync" }
+            val epoch = cls.declaredConstructors.single().apply { isAccessible = true }
+                .newInstance("session", "p", "push", 0, "a", 1L)
+            set(s, "activeCarousel", epoch)
+            val expiry = java.util.concurrent.FutureTask<Unit> {
+                call(s, "advanceSyncedCarousel", epoch, pl, 501L)
+                Unit
+            }
+            val timer = Thread(expiry, "test-dwell").apply { isDaemon = true }
+            val clear = java.util.concurrent.FutureTask<Unit> {
+                // Force contention exactly where the timer needs to publish its next index.
+                synchronized(get(s, "cacheGenerationLock")!!) {
+                    timer.start()
+                    val deadline = System.nanoTime() + 2_000_000_000L
+                    fun contending() = timer.state == Thread.State.BLOCKED &&
+                        timer.stackTrace.firstOrNull()?.methodName == "advanceSyncedCarousel"
+                    while (!contending() && !expiry.isDone && System.nanoTime() < deadline) {
+                        Thread.yield()
+                    }
+                    check(contending()) { "timer did not contend for generation" }
+                    call(s, "hPlaylist", jsonObj { put("playlist_id", "p"); put("items", Json.Arr(emptyList())) })
+                }
+                Unit
+            }
+            val writer = Thread(clear, "test-clear").apply { isDaemon = true; start() }
+            writer.join(4000)
+            assertTrue("playlist clear deadlocked against dwell commit", clear.isDone)
+            clear.get()
+            expiry.get(2, java.util.concurrent.TimeUnit.SECONDS)
+            assertEquals("idle", s.debugPlayState())
+            assertNull(s.currentItemForDebug())
+            assertNull((get(s, "mediaStore") as MediaStore).getLastTask())
+        } finally { close(s) }
+    }
+
+    private fun prepareVideo(s: PlayerService, id: String = "sync", cached: Boolean = true,
+                             url: String = "unused", type: String = "video"): Json.Obj {
+        val pl = Playlist.fromJson(Json.parse("""{"playlist_id":"p","push_id":"push","loop_mode":"none","items":[
+            {"item_id":"v","type":"$type","url":"$url","size":4}]}"""))!!
+        set(s, "playlist", pl)
+        if (cached) (get(s, "downloader") as Downloader).localPath(pl.items.single()).writeBytes(byteArrayOf(1,2,3,4))
+        val payload = jsonObj {
+            put("playlist_id", "p"); put("push_id", "push"); put("prepare_id", id); put("group_id", "g")
+            put("prefetch", !cached); put("barrier_timeout_ms", 3000L)
+        }
+        val env = Envelope.Parsed(1, "prepare", "msg-$id", 1L, "broker", "player", "", payload, payload)
+        call(s, "onBrokerMessage", "prepare", payload, env, 0L)
+        return payload
+    }
+
+    @Test fun wallOpt_cachedVideoWaitsForDecoderAndPlayAtReusesPrime() = runTest {
+        val (s, _, link) = fixture(this)
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val backend = Backend().apply { decoderState = "buffering" }
+            controller(backend)
+            val payload = prepareVideo(s)
+            runCurrent()
+            assertEquals(1, backend.sources.size)
+            assertTrue("prepare replied while decoder was buffering", link.sent.isEmpty())
+            backend.decoderState = "ready"
+            advanceTimeBy(250); runCurrent()
+            val ready = link.sent.single { it.first == "ready" }.second
+            assertEquals("sync", ready["prepare_id"].asString())
+            assertEquals("g", ready["group_id"].asString())
+            assertEquals(true, ready["ready"].asBoolOrNull())
+            val ack = link.sent.single { it.first == "ack" }.second
+            assertEquals("msg-sync", ack["ack_of"].asString())
+            assertEquals(true, ack["ok"].asBoolOrNull())
+            call(s, "hPlayAt", payload)
+            runCurrent()
+            assertEquals(1, backend.plays)
+            assertEquals("play_at discarded the primed decoder", 1, backend.sources.size)
+        } finally { Dispatchers.resetMain(); close(s) }
+    }
+
+    @Test fun wallOpt_unfinishedSeekTimesOutOnce() = runTest {
+        val (s, _, link) = fixture(this)
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val backend = Backend().apply { decoderState = "seeking" }
+            controller(backend)
+            prepareVideo(s)
+            advanceTimeBy(2999); runCurrent()
+            assertTrue("a pending seek is not ready", link.sent.isEmpty())
+            advanceTimeBy(1); runCurrent()
+            backend.decoderState = "prepared"
+            advanceUntilIdle()
+            assertEquals(false, link.sent.single { it.first == "ready" }.second["ready"].asBoolOrNull())
+            assertEquals(false, link.sent.single { it.first == "ack" }.second["ok"].asBoolOrNull())
+        } finally { Dispatchers.resetMain(); close(s) }
+    }
+
+    @Test fun wallOpt_replacedControllerCannotCertifyItsOwnSuccessor() = runTest {
+        val (s, _, link) = fixture(this)
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val old = Backend().apply { decoderState = "preparing" }
+            controller(old)
+            prepareVideo(s); runCurrent()
+            assertEquals(1, old.sources.size)
+            val replacement = Backend()
+            controller(replacement)
+            old.decoderState = "prepared"
+            advanceUntilIdle()
+            assertEquals(false, link.sent.single { it.first == "ready" }.second["ready"].asBoolOrNull())
+            assertTrue(replacement.sources.isEmpty())
+        } finally { Dispatchers.resetMain(); close(s) }
+    }
+
+    @Test fun wallOpt_missingControllerCannotAckCachedVideo() = runTest {
+        val (s, _, link) = fixture(this)
+        try {
+            prepareVideo(s)
+            advanceUntilIdle()
+            assertEquals(false, link.sent.single { it.first == "ready" }.second["ready"].asBoolOrNull())
+            assertEquals(false, link.sent.single { it.first == "ack" }.second["ok"].asBoolOrNull())
+        } finally { close(s) }
+    }
+
+    @Test fun wallOpt_cacheBarrierRequiresDecoderAndReportsFailure() = runTest {
+        val (s, settings, link) = fixture(this)
+        val server = okhttp3.mockwebserver.MockWebServer()
+        server.start()
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            settings.cacheMaxBytes = 0L
+            server.enqueue(okhttp3.mockwebserver.MockResponse().setBody("data"))
+            val backend = Backend().apply { decoderState = "preparing" }
+            controller(backend)
+            prepareVideo(s, cached = false, url = server.url("/v").toString())
+            val downloader = get(s, "downloader") as Downloader
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (!downloader.isReady("v") && System.nanoTime() < deadline) Thread.sleep(5)
+            assertTrue("fixture download did not finish", downloader.isReady("v"))
+            runCurrent()
+            assertEquals(1, backend.sources.size)
+            assertTrue("cache completion is too early", link.sent.isEmpty())
+            backend.fail()
+            advanceUntilIdle()
+            assertEquals(false, link.sent.single { it.first == "ready" }.second["ready"].asBoolOrNull())
+            assertEquals(false, link.sent.single { it.first == "ack" }.second["ok"].asBoolOrNull())
+        } finally { Dispatchers.resetMain(); close(s); server.shutdown() }
+    }
+
+    @Test fun wallOpt_supersededAndStoppedPrepareCannotReplyLate() = runTest {
+        val (s, _, link) = fixture(this)
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val backend = Backend().apply { decoderState = "preparing" }
+            controller(backend)
+            prepareVideo(s, "old"); runCurrent()
+            prepareVideo(s, "new"); runCurrent()
+            assertEquals(2, backend.sources.size)
+            call(s, "hStop", jsonObj {})
+            backend.decoderState = "prepared"
+            advanceUntilIdle()
+            assertTrue("cancelled prepare acknowledged", link.sent.isEmpty())
+            assertEquals("idle", s.debugPlayState())
+        } finally { Dispatchers.resetMain(); close(s) }
+    }
+
+    @Test fun wallOpt_parkedPrepareAcknowledgesOriginalMessageOnlyAfterAdoption() = runTest {
+        val (s, settings, link) = fixture(this)
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            settings.cacheMaxBytes = 0L
+            val backend = Backend().apply { decoderState = "preparing" }
+            controller(backend)
+            val payload = jsonObj {
+                put("playlist_id", "p"); put("push_id", "push"); put("prepare_id", "delayed")
+            }
+            val env = Envelope.Parsed(1, "prepare", "original", 1L, "broker", "player", "", payload, payload)
+            call(s, "onBrokerMessage", "prepare", payload, env, 0L)
+            runCurrent()
+            assertTrue("parked command acknowledged before playlist", link.sent.isEmpty())
+            val pl = Playlist.fromJson(Json.parse("""{"playlist_id":"p","push_id":"push","items":[
+                {"item_id":"v","type":"video","url":"unused","size":4}]}"""))!!
+            (get(s, "downloader") as Downloader).localPath(pl.items.single()).writeBytes(byteArrayOf(1,2,3,4))
+            call(s, "hPlaylist", pl.raw); runCurrent()
+            assertTrue(link.sent.isEmpty())
+            assertEquals(1, backend.sources.size)
+            backend.decoderState = "prepared"
+            advanceUntilIdle()
+            assertEquals("original", link.sent.single { it.first == "ack" }.second["ack_of"].asString())
+            val ready = link.sent.single { it.first == "ready" }.second
+            assertEquals("delayed", ready["prepare_id"].asString())
+            assertEquals(true, ready["ready"].asBoolOrNull())
+        } finally { Dispatchers.resetMain(); close(s) }
+    }
+
+    @Test fun wallOpt_imagePrepareKeepsCacheOnlyPath() = runTest {
+        val (s, _, link) = fixture(this)
+        try {
+            prepareVideo(s, type = "image"); runCurrent()
+            assertEquals(true, link.sent.single { it.first == "ready" }.second["ready"].asBoolOrNull())
+            assertEquals(true, link.sent.single { it.first == "ack" }.second["ok"].asBoolOrNull())
+        } finally { close(s) }
+    }
+
+    @Test fun wallOpt_localResetRetiresMatchingMigrationOwner() {
+        val storage = Storage()
+        val service = Settings(storage)
+        val activity = Settings(storage)
+        service.commitTransport(TransportSelector.Intent.BROKER, "old.invalid", 8770, false)
+        val (previous, owner) = service.beginTransport(TransportSelector.Intent.AUTO, "", 8770, false)
+        activity.resetConnection() // same endpoint and mode, new operator decision
+        assertFalse(service.rollbackTransport(owner, previous))
+        assertEquals(TransportSelector.Intent.AUTO, service.transportIntent)
+        assertFalse(service.isConfigured)
+        assertFalse(service.hasBroker)
+    }
+
+    @Test fun wallOpt_settingsRestartReplacesOnlyTheLiveTransport() = runTest {
+        val (s, settings, old) = fixture(this)
+        try {
+            set(s, "started", true)
+            set(s, "transportLoopsStarted", true)
+            set(s, "playState", "playing")
+            val next = Link()
+            val starts = mutableListOf<Pair<Long, String>>()
+            val select: suspend (Long) -> Unit = { generation ->
+                starts.add(generation to settings.brokerHost)
+                set(s, "link", next)
+            }
+            // Only replace the network edge. The released service returns before it gets there.
+            if (s.javaClass.declaredFields.any { it.name == "startTransport" }) set(s, "startTransport", select)
+            settings.commitTransport(TransportSelector.Intent.BROKER, "new.invalid", 8770, false)
+            call(s, "startSubsystems")
+            runCurrent()
+            assertEquals("settings request left old route connected", 1, old.stops)
+            assertEquals(listOf(1L to "new.invalid"), starts)
+            assertSame(next, get(s, "link"))
+            assertEquals("playing", s.debugPlayState())
+            assertTrue(coroutineContext.job.children.none())
+            settings.resetConnection()
+            call(s, "startSubsystems"); runCurrent()
+            assertEquals(1, next.stops)
+            assertEquals(2L to "", starts.last())
+            assertEquals(TransportSelector.Intent.AUTO, settings.transportIntent)
+        } finally { close(s) }
+    }
+
+    @Test fun wallOpt_stopSilencesLateMusicErrorAndCompletion() = runTest {
+        val (s, settings, _) = fixture(this)
+        try {
+            val pl = music(8)
+            settings.cacheMaxBytes = 0L
+            set(s, "musicPlaylist", pl)
+            (get(s, "runtimeModeState") as PlaybackModeState).setMode(PlaybackMode.MUSIC)
+            (get(s, "downloader") as Downloader).localPath(pl.items.single()).writeBytes(byteArrayOf(1,2,3,4))
+            val backend = Backend()
+            controller(backend)
+            call(s, "wireController")
+            invokeSuspend(s, "resumeLast")
+            val lateEnd = backend.onEnded!!
+            call(s, "hStop", jsonObj {})
+            backend.fail()
+            lateEnd()
+            coroutineContext.job.children.toList().joinAll()
+            assertEquals("idle", s.debugPlayState())
+            assertEquals(1, backend.sources.size)
+            assertEquals(emptySet<String>(), get(s, "musicFailures"))
+        } finally { close(s) }
+    }
+
+    @Test fun wallOpt_stopRevokesQueuedMusicAndUiRestore() = runTest {
+        val (s, settings, _) = fixture(this)
+        try {
+            val pl = music(8)
+            settings.cacheMaxBytes = 0L
+            set(s, "musicPlaylist", pl)
+            (get(s, "runtimeModeState") as PlaybackModeState).setMode(PlaybackMode.MUSIC)
+            (get(s, "downloader") as Downloader).localPath(pl.items.single()).writeBytes(byteArrayOf(1,2,3,4))
+            val backend = Backend()
+            controller(backend)
+            s.onPlayerUiReady()
+            call(s, "hAdvance", jsonObj {}, 1)
+            call(s, "hStop", jsonObj {})
+            coroutineContext.job.children.toList().joinAll()
+            assertEquals("stop must win over both queued loads", emptyList<String>(), backend.sources)
+            assertEquals("idle", s.debugPlayState())
+            assertEquals(0L, get(s, "musicPlayCount"))
+            call(s, "hAdvance", jsonObj {}, 1)
+            coroutineContext.job.children.toList().joinAll()
+            assertEquals("explicit next must still work", 1, backend.sources.size)
+            val lateEnd = backend.onEnded!!
+            call(s, "hStop", jsonObj {})
+            lateEnd()
+            coroutineContext.job.children.toList().joinAll()
+            assertEquals(1, backend.sources.size)
+            assertEquals("idle", s.debugPlayState())
+        } finally { close(s) }
     }
 
     @Test fun AND04_firstMusicLoadAfterRestartUsesLocalBytes() = runTest {

@@ -58,6 +58,7 @@ def test_loop_mode_forwarded_verbatim():
         controller, player = _wire_group(hub)
         payload = {
             "playlist_id": "pl-1", "group_id": "lobby", "sync": True,
+            "push_id": "push-1",
             "loop_mode": "one", "loop": True, "mode": "replace",
             "items": [{"item_id": "a", "type": "video", "url": "http://x/a"}],
         }
@@ -71,6 +72,7 @@ def test_loop_mode_forwarded_verbatim():
         assert fwd["payload"]["loop_mode"] == "one"
         assert fwd["payload"]["loop"] is True
         assert fwd["payload"]["mode"] == "replace"
+        assert fwd["payload"]["push_id"] == "push-1"
         assert fwd["payload"]["items"] == payload["items"]
     finally:
         os.path.exists(path) and os.unlink(path)

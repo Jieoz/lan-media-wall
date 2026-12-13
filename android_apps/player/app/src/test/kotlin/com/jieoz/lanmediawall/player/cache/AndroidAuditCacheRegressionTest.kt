@@ -29,6 +29,91 @@ class AndroidAuditCacheRegressionTest {
         return check()
     }
 
+    @Test fun wallOpt_repeatedPrefetchPromotesRealDeferredWorker() {
+        val server = MockWebServer()
+        server.start()
+        server.enqueue(MockResponse().setBody(okio.Buffer().write(bytes)))
+        val d = Downloader(temp.newFolder("media"))
+        val pool = d.javaClass.getDeclaredField("pool").let {
+            it.isAccessible = true; it.get(d) as BoundedDownloadExecutor
+        }
+        val entered = CountDownLatch(2)
+        val advance = CountDownLatch(1)
+        val nextPair = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        try {
+            repeat(2) { pool.submit("first-$it", DownloadPriority.BACKGROUND) {
+                entered.countDown(); advance.await(10, TimeUnit.SECONDS)
+            } }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            repeat(64) { assertEquals(SubmitResult.ACCEPTED, pool.submit("queued-$it", DownloadPriority.BACKGROUND) {
+                nextPair.countDown(); release.await(10, TimeUnit.SECONDS)
+            }) }
+            val song = item("song", server.url("/song").toString())
+            d.prefetch(listOf(song)) // full bounded executor → real backlog entry
+            assertEquals("pending", d.cacheStatus()["song"])
+            advance.countDown()
+            assertTrue(nextPair.await(2, TimeUnit.SECONDS))
+            // Repeat before refill. Keep both workers parked until the real task is admitted.
+            d.prefetchForeground(song)
+            d.prefetch(listOf(song))
+            d.javaClass.getDeclaredMethod("pumpBacklog").apply { isAccessible = true }.invoke(d)
+            release.countDown()
+            assertTrue("promoted task lost, status=${d.cacheStatus()}", waitFor { d.isReady("song") })
+            assertArrayEquals(bytes, d.readyPath("song")!!.readBytes())
+            assertEquals(1, server.requestCount)
+            assertTrue(d.inflightPaths().isEmpty())
+        } finally { advance.countDown(); release.countDown(); d.stop(); server.shutdown() }
+    }
+
+    @Test fun wallOpt_retiredQueuedTokenCannotSwallowItsReplacement() {
+        val server = MockWebServer()
+        server.start()
+        server.enqueue(MockResponse().setBody(okio.Buffer().write(bytes)))
+        val d = Downloader(temp.newFolder("media"))
+        val pool = d.javaClass.getDeclaredField("pool").let {
+            it.isAccessible = true; it.get(d) as BoundedDownloadExecutor
+        }
+        val entered = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        try {
+            repeat(2) { pool.submit("first-$it", DownloadPriority.BACKGROUND) {
+                entered.countDown(); release.await(10, TimeUnit.SECONDS)
+            } }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            d.prefetch(listOf(item("song", server.url("/old").toString())))
+            d.pruneEntries(listOf("song"))
+            d.prefetchForeground(item("song", server.url("/new").toString()))
+            release.countDown()
+            assertTrue("replacement must reach ready", waitFor { d.isReady("song") })
+            assertEquals("/new", server.takeRequest(1, TimeUnit.SECONDS)?.path)
+            assertEquals(1, server.requestCount)
+        } finally { release.countDown(); d.stop(); server.shutdown() }
+    }
+
+    @Test fun wallOpt_retryFromErrorNotificationQueuesRealSuccessor() {
+        val server = MockWebServer()
+        server.start()
+        server.enqueue(MockResponse().setResponseCode(404))
+        server.enqueue(MockResponse().setBody(okio.Buffer().write(bytes)))
+        val retried = java.util.concurrent.atomic.AtomicBoolean()
+        val song = item("song", server.url("/song").toString())
+        lateinit var d: Downloader
+        d = Downloader(temp.newFolder("media"), onChange = {
+            // The previous worker is still on the stack and active in the executor.
+            if (d.cacheStatus()["song"] == "error:http-404" && retried.compareAndSet(false, true)) {
+                d.prefetchForeground(song)
+            }
+        })
+        try {
+            d.prefetch(listOf(song))
+            assertTrue("terminal error swallowed the retry", waitFor { d.isReady("song") })
+            assertTrue(retried.get())
+            assertEquals(2, server.requestCount)
+            assertArrayEquals(bytes, d.readyPath("song")!!.readBytes())
+        } finally { d.stop(); server.shutdown() }
+    }
+
     @Test fun AND01_traversalNeverResolvesOutsideRoot() {
         val d = Downloader(temp.newFolder("media"))
         try {

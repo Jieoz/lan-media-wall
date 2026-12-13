@@ -80,18 +80,25 @@ class SyncManager:
         # an old fingerprint and accidentally accept its delayed legacy ready.
         self._legacy_seen = set()
 
+    def cancel_members(self, members: Set[str]) -> None:
+        """Retire only the affected devices, including any collected ready."""
+        for old in list(self._sessions.values()):
+            old.expected.difference_update(members)
+            old.ready.difference_update(members)
+            if not old.expected:
+                self.complete(old)
+
+    def disconnect(self, device_id: str) -> None:
+        self.cancel_members({device_id})
+        # Old sockets cannot submit ready on behalf of the new registration.
+        self._legacy_seen = {key for key in self._legacy_seen if key[0] != device_id}
+
     def start(self, session_id: str, group_id: str, playlist_id: str,
               expected: Set[str], *, push_id: str = "", start_index: int = 0, seek_ms: int = 0,
               now_ms: Optional[int] = None,
               timeout_ms: Optional[int] = None) -> SyncSession:
         now_ms = now_ms if now_ms is not None else server_now_ms()
-        # A device may prepare only one timeline at a time. Preserve disjoint
-        # group/unicast members; cancel superseded members and their timers.
-        for old in list(self._sessions.values()):
-            old.expected.difference_update(expected)
-            old.ready.intersection_update(old.expected)
-            if not old.expected:
-                self.complete(old, now_ms=now_ms)
+        self.cancel_members(expected)
         session = SyncSession(
             session_id=session_id,
             group_id=group_id,
@@ -173,4 +180,4 @@ class SyncManager:
     def expired_sessions(self, now_ms: Optional[int] = None) -> List[SyncSession]:
         now_ms = now_ms if now_ms is not None else server_now_ms()
         return [s for s in self._sessions.values()
-                if not s.done and s.is_expired(now_ms)]
+                if not s.done and (s.is_expired(now_ms) or s.all_ready())]

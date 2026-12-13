@@ -254,18 +254,24 @@ class MpvController:
         decoder is primed and play_at just flips pause off (§9.1)."""
         self.set_property("pause", True)
         self.loadfile(path, "replace")
-        # wait briefly for the file to load before seeking
-        self._wait_seekable(timeout=5.0)
-        if seek_ms > 0:
-            self.seek_abs_ms(seek_ms)
-
-    def _wait_seekable(self, timeout: float) -> None:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if self.get_property_safe("seekable", False) or \
-               self.get_property_safe("duration") is not None:
-                return
+        # loadfile and seek acknowledge submission before decoding completes.
+        deadline = time.monotonic() + 5.0
+        sought = seek_ms <= 0
+        while time.monotonic() < deadline:
+            current = self.get_property_safe("path")
+            if (current and os.path.normcase(current) == os.path.normcase(path)
+                    and self.get_property_safe("pause") is True
+                    and self.get_property_safe("seeking") is False):
+                if not sought and self.get_property_safe("seekable") is True:
+                    self.seek_abs_ms(seek_ms)
+                    sought = True
+                    continue
+                if sought:
+                    position = self.get_property_safe("time-pos")
+                    if position is not None and abs(position * 1000 - seek_ms) <= 100:
+                        return
             time.sleep(0.05)
+        raise MpvIPCError("preload or seek timed out")
 
     def seek_abs_ms(self, ms: int) -> None:
         self._command("seek", ms / 1000.0, "absolute", "exact")

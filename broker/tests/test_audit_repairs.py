@@ -280,3 +280,329 @@ async def test_B06_update_and_diagnostic_status_owned_by_connection(hub):
     for kind in ('diagnostic_status','download_logs_result','ack','error'):
         await frame(hub, a, kind, dict(device_id='b', status='synthetic'))
         assert messages(ctl, kind)[-1]['payload']['device_id'] == 'a'
+
+@pytest.mark.asyncio
+async def test_B08_stop_cancels_pending_prepare(hub):
+    a = await peer(hub, 'player', 'a')
+    b = await peer(hub, 'player', 'b')
+    ctl = await peer(hub, 'controller', 'c')
+    prepare_id = await frame(
+        hub, ctl, 'prepare', dict(group_id='g', playlist_id='pl'), 'group:g')
+
+    await frame(hub, ctl, 'stop', dict(group_id='g'), 'group:g')
+    await frame(hub, a, 'ready', dict(playlist_id='pl', prepare_id=prepare_id))
+    await frame(hub, b, 'ready', dict(playlist_id='pl', prepare_id=prepare_id))
+
+    assert hub.sync.get(prepare_id) is None
+    assert not messages(a, 'play_at')
+    assert not messages(b, 'play_at')
+
+@pytest.mark.asyncio
+async def test_B08_reconnect_cancels_old_prepare_generation(hub):
+    old_a = await peer(hub, 'player', 'a')
+    b = await peer(hub, 'player', 'b')
+    ctl = await peer(hub, 'controller', 'c')
+    prepare_id = await frame(
+        hub, ctl, 'prepare', dict(group_id='g', playlist_id='pl'), 'group:g')
+
+    new_a = await peer(hub, 'player', 'a')
+    await frame(hub, old_a, 'ready', dict(playlist_id='pl', prepare_id=prepare_id))
+    await frame(hub, new_a, 'ready', dict(playlist_id='pl', prepare_id=prepare_id))
+    await frame(hub, b, 'ready', dict(playlist_id='pl', prepare_id=prepare_id))
+
+    assert hub.sync.get(prepare_id) is None
+    assert hub.players['a'] is new_a
+    assert not messages(new_a, 'play_at')
+    assert len(messages(b, 'play_at')) == 1
+
+    fresh = await frame(hub, ctl, 'prepare', dict(group_id='g', device_id='a', playlist_id='pl'))
+    await frame(hub, old_a, 'ready', dict(playlist_id='pl'))
+    assert not messages(new_a, 'play_at')
+    await hub._cleanup(old_a)
+    await frame(hub, new_a, 'ready', dict(playlist_id='pl'))
+    assert messages(new_a, 'play_at')[0]['payload']['sync_session_id'] == fresh
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['stop', 'disconnect', 'delete_group', 'standby'])
+async def test_B08_timeout_does_not_reuse_invalidated_ready(hub, change):
+    a = await peer(hub, 'player', 'a')
+    b = await peer(hub, 'player', 'b')
+    await peer(hub, 'player', 'waiting')
+    ctl = await peer(hub, 'controller', 'c')
+    hub.sync.timeout_ms = 0
+    await frame(hub, ctl, 'prepare', dict(group_id='g', playlist_id='pl'))
+    for player in (a, b):
+        await frame(hub, player, 'ready', dict(playlist_id='pl'))
+    if change == 'stop':
+        await frame(hub, ctl, 'stop', dict(device_id='a'))
+    elif change == 'disconnect':
+        await hub._cleanup(a)
+        a = await peer(hub, 'player', 'a')
+    elif change == 'delete_group':
+        await frame(hub, ctl, 'delete_group', dict(group_id='g'))
+    else:
+        await frame(hub, a, 'status', dict(runtime_mode='standby'))
+    await hub.check_sync_timeouts()
+    assert not messages(a, 'play_at')
+    assert len(messages(b, 'play_at')) == (0 if change == 'delete_group' else 1)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['prepare', 'play_at'])
+async def test_B08_stop_during_fanout_suppresses_later_send(hub, kind):
+    a = await peer(hub, 'player', 'a')
+    b = await peer(hub, 'player', 'b')
+    ctl = await peer(hub, 'controller', 'c')
+    other = await peer(hub, 'controller', 'other')
+    send = a.ws.send
+
+    async def interrupt(data):
+        if json.loads(data)['type'] == kind:
+            await frame(hub, other, 'stop', {}, 'player:b')
+        await send(data)
+
+    a.ws.send = interrupt
+    await frame(hub, ctl, 'prepare', dict(group_id='g', playlist_id='pl'))
+    for player in (a, b):
+        await frame(hub, player, 'ready', dict(playlist_id='pl'))
+    assert messages(b, 'stop')
+    assert not messages(b, kind)
+    assert not messages(b, 'play_at')
+    assert len(messages(a, 'play_at')) == 1
+
+@pytest.mark.asyncio
+async def test_B08_ready_sibling_starts_when_last_waiter_stops(hub):
+    a = await peer(hub, 'player', 'a')
+    b = await peer(hub, 'player', 'b')
+    ctl = await peer(hub, 'controller', 'c')
+    await frame(hub, ctl, 'prepare', dict(group_id='g', playlist_id='pl', prefetch=True))
+    await frame(hub, b, 'ready', dict(playlist_id='pl'))
+    assert not messages(b, 'play_at')
+    await frame(hub, ctl, 'stop', {}, 'player:a')
+    await hub.check_sync_timeouts()  # Next timer tick, well before the long barrier.
+    assert len(messages(b, 'play_at')) == 1
+    assert not messages(a, 'play_at')
+
+@pytest.mark.asyncio
+async def test_B08_immediate_start_replaces_pending_barrier(hub):
+    a = await peer(hub, 'player', 'a')
+    b = await peer(hub, 'player', 'b')
+    ctl = await peer(hub, 'controller', 'c')
+    await frame(hub, ctl, 'prepare', dict(group_id='g', playlist_id='old'))
+    await frame(hub, a, 'ready', dict(playlist_id='old'))
+    await frame(hub, ctl, 'update_group', dict(group_id='g', sync=False))
+    await frame(hub, ctl, 'prepare', dict(group_id='g', playlist_id='now'))
+    await frame(hub, b, 'ready', dict(playlist_id='old'))
+    for player in (a, b):
+        assert [m['payload']['playlist_id'] for m in messages(player, 'play_at')] == ['now']
+
+@pytest.mark.asyncio
+async def test_B08_group_change_cancels_only_moved_player_from_prepare(hub):
+    a = await peer(hub, 'player', 'a')
+    b = await peer(hub, 'player', 'b')
+    ctl = await peer(hub, 'controller', 'c')
+    prepare_id = await frame(
+        hub, ctl, 'prepare', dict(group_id='g', playlist_id='pl'), 'group:g')
+    await frame(hub, a, 'ready', dict(playlist_id='pl', prepare_id=prepare_id))
+
+    await frame(hub, ctl, 'assign_group', dict(device_id='a', group_id='other'))
+    await frame(hub, b, 'ready', dict(playlist_id='pl', prepare_id=prepare_id))
+
+    assert hub.reg.get('a').group_id == 'other'
+    assert not messages(a, 'play_at')
+    assert len(messages(b, 'play_at')) == 1
+
+@pytest.mark.asyncio
+async def test_B08_matching_playlist_unparks_pending_prepare(hub):
+    a = await peer(hub, 'player', 'a')
+    ctl = await peer(hub, 'controller', 'c')
+    job = dict(group_id='g', playlist_id='pl', push_id='same-push')
+    sid = await frame(hub, ctl, 'prepare', job, 'player:a')
+    await frame(hub, ctl, 'playlist', dict(job, items=[{'item_id': 'one'}]), 'player:a')
+    await frame(hub, a, 'ready', dict(job, ready=True))
+    assert [m['payload']['sync_session_id'] for m in messages(a, 'play_at')] == [sid]
+
+@pytest.mark.asyncio
+async def test_B08_single_player_replace_preserves_other_group_members(hub):
+    a = await peer(hub, 'player', 'a')
+    b = await peer(hub, 'player', 'b')
+    ctl = await peer(hub, 'controller', 'c')
+    prepare_id = await frame(
+        hub, ctl, 'prepare', dict(group_id='g', playlist_id='old'), 'group:g')
+
+    await frame(hub, ctl, 'playlist', {
+        'group_id': 'g', 'playlist_id': 'new', 'mode': 'replace', 'items': []
+    }, 'player:a')
+    await frame(hub, b, 'ready', dict(playlist_id='old', prepare_id=prepare_id))
+
+    assert hub.sync.get(prepare_id) is None
+    assert not messages(a, 'play_at')
+    assert len(messages(b, 'play_at')) == 1
+    assert hub.reg.groups_snapshot()[0]['playlist_id'] is None
+
+@pytest.mark.asyncio
+async def test_B09_conflicting_config_does_not_persist_unapplied_fields(hub):
+    a = await peer(hub, 'player', 'a')
+    ctl = await peer(hub, 'controller', 'c')
+    dev = hub.reg.get('a')
+    original_name, original_group = dev.device_name, dev.group_id
+
+    await frame(hub, ctl, 'configure_device', {
+        'request_id': 'conflict', 'device_id': 'a', 'base_revision': 7,
+        'device_name': 'Unapplied name', 'group_id': 'other',
+    }, 'player:a')
+    await frame(hub, a, 'config_patch_result', {
+        'request_id': 'conflict', 'device_id': 'a', 'ok': False,
+        'conflict': True, 'revision': 8, 'applied': {},
+    })
+
+    assert dev.device_name == original_name
+    assert dev.group_id == original_group
+    saved = registry.Registry(hub.reg.state_path).get('a')
+    assert saved is not None
+    assert (saved.device_name, saved.group_id) == (original_name, original_group)
+    assert messages(ctl, 'config_patch_result')[0]['payload']['conflict'] is True
+
+@pytest.mark.asyncio
+async def test_B09_partial_config_commits_only_confirmed_fields(hub):
+    a = await peer(hub, 'player', 'a')
+    ctl = await peer(hub, 'controller', 'c')
+    await frame(hub, ctl, 'configure_device', dict(
+        request_id='patch', device_id='a', group_id='other', device_name=' Name '))
+    assert messages(a, 'configure_device')
+    saved = registry.Registry(hub.reg.state_path).get('a')
+    assert saved is not None and saved.group_id == 'g'
+    await hub._cleanup(ctl)
+    await frame(hub, a, 'config_patch_result', dict(
+        request_id='patch', ok=False, conflict=False, applied={'device_name': 'Name'},
+        rejected=[{'field': 'group_id', 'reason': 'invalid_value'}]))
+    saved = registry.Registry(hub.reg.state_path).get('a')
+    assert saved is not None
+    assert (saved.device_name, saved.group_id) == ('Name', 'g')
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['transport_configure', 'rotate_device_key'])
+async def test_B09_only_safe_patch_can_change_registry(hub, kind):
+    a = await peer(hub, 'player', 'a')
+    ctl = await peer(hub, 'controller', 'c')
+    await frame(hub, ctl, kind, dict(request_id='other', device_id='a', group_id='other'))
+    assert messages(a, kind)
+    await frame(hub, a, 'config_patch_result', dict(
+        request_id='other', ok=True, applied={'group_id': 'other'}))
+    assert hub.reg.get('a').group_id == 'g'
+    assert messages(ctl, 'config_patch_result')
+
+@pytest.mark.asyncio
+async def test_B09_late_config_result_cannot_reverse_assign_group(hub):
+    a = await peer(hub, 'player', 'a')
+    ctl = await peer(hub, 'controller', 'c')
+    await frame(hub, ctl, 'configure_device', dict(
+        request_id='move', device_id='a', group_id='other'))
+    await frame(hub, ctl, 'assign_group', dict(device_id='a', group_id='newer'))
+    await frame(hub, a, 'config_patch_result', dict(
+        request_id='move', ok=True, applied={'group_id': 'other'}))
+    assert hub.reg.get('a').group_id == 'newer'
+    assert messages(ctl, 'config_patch_result')
+
+@pytest.mark.asyncio
+async def test_B09_older_applied_result_cannot_revert_newer_revision(hub):
+    a = await peer(hub, 'player', 'a')
+    ctl = await peer(hub, 'controller', 'c')
+    for group in ('first', 'second'):
+        await frame(hub, ctl, 'configure_device', dict(
+            request_id=group, device_id='a', group_id=group))
+    for group, revision in [('second', 2), ('first', 1)]:
+        await frame(hub, a, 'config_patch_result', dict(
+            request_id=group, ok=True, revision=revision, applied={'group_id': group}))
+    assert hub.reg.get('a').group_id == 'second'
+    assert len(messages(ctl, 'config_patch_result')) == 2
+
+@pytest.mark.asyncio
+async def test_B09_legacy_no_id_keeps_registry_update(hub):
+    a = await peer(hub, 'player', 'a')
+    ctl = await peer(hub, 'controller', 'c')
+    await frame(hub, ctl, 'configure_device', dict(device_id='a', group_id='other'))
+    assert messages(a, 'configure_device')[0]['payload'] == dict(device_id='a', group_id='other')
+    saved = registry.Registry(hub.reg.state_path).get('a')
+    assert saved is not None and saved.group_id == 'other'
+
+@pytest.mark.asyncio
+async def test_B09_applied_group_change_retires_old_ready(hub):
+    a = await peer(hub, 'player', 'a')
+    b = await peer(hub, 'player', 'b')
+    ctl = await peer(hub, 'controller', 'c')
+    await frame(hub, ctl, 'prepare', dict(group_id='g', playlist_id='pl'))
+    await frame(hub, a, 'ready', dict(playlist_id='pl'))
+    await frame(hub, ctl, 'configure_device', dict(
+        request_id='move', device_id='a', group_id='other'))
+    await frame(hub, a, 'config_patch_result', dict(
+        request_id='move', ok=True, applied={'group_id': 'other'}))
+    await frame(hub, b, 'ready', dict(playlist_id='pl'))
+    saved = registry.Registry(hub.reg.state_path).get('a')
+    assert saved is not None and saved.group_id == 'other'
+    assert not messages(a, 'play_at')
+    assert len(messages(b, 'play_at')) == 1
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['music', 'standby'])
+async def test_B10_prepare_targets_only_visual_members(hub, mode):
+    visual = await peer(hub, 'player', 'visual')
+    nonvisual = await peer(hub, 'player', 'nonvisual')
+    ctl = await peer(hub, 'controller', 'c')
+    await frame(hub, nonvisual, 'status', {
+        'device_id': 'nonvisual', 'online': True, 'runtime_mode': mode,
+    })
+    prepare_id = await frame(
+        hub, ctl, 'prepare', dict(group_id='g', playlist_id='pl'), 'group:g')
+
+    assert hub.sync.get(prepare_id).expected == {'visual'}
+    assert len(messages(visual, 'prepare')) == 1
+    assert not messages(nonvisual, 'prepare')
+    await frame(hub, visual, 'ready', dict(playlist_id='pl', prepare_id=prepare_id))
+    assert len(messages(visual, 'play_at')) == 1
+    assert not messages(nonvisual, 'play_at')
+
+@pytest.mark.asyncio
+async def test_B10_immediate_and_unicast_skip_nonvisual_players(hub):
+    a = await peer(hub, 'player', 'a')
+    b = await peer(hub, 'player', 'b')
+    ctl = await peer(hub, 'controller', 'c')
+    await frame(hub, a, 'status', dict(runtime_mode='music'))
+    await frame(hub, ctl, 'update_group', dict(group_id='g', sync=False))
+    await frame(hub, ctl, 'prepare', dict(group_id='g', playlist_id='pl'))
+    await frame(hub, ctl, 'prepare', dict(group_id='g', device_id='a', playlist_id='single'))
+    assert not messages(a, 'play_at')
+    assert not messages(a, 'prepare')
+    assert len(messages(b, 'play_at')) == 1
+
+@pytest.mark.asyncio
+async def test_B11_controller_send_failure_does_not_unregister_player(hub):
+    ctl = await peer(hub, 'controller', 'c')
+    attempts = []
+
+    async def broken_send(data):
+        attempts.append(json.loads(data)['type'])
+        raise ConnectionError('synthetic controller send failure')
+
+    ctl.ws.send = broken_send
+
+    class IncomingWS(WS):
+        async def __aiter__(self):
+            def wire(kind, **payload):
+                return envelope.dumps(envelope.build_envelope(
+                    kind, payload, 'player:a', 'broker', hub.psk, sign=False))
+
+            yield wire('hello', role='player', device_id='a', group_id='g')
+            await frame(hub, ctl, 'set_runtime_mode', dict(
+                request_id='mode-1', device_id='a', mode='visual'))
+            yield wire('runtime_mode_result', request_id='mode-1', device_id='a',
+                       ok=True, runtime_mode='visual')
+            yield wire('status', state='playing')
+            self.still_online = hub.players['a'].ws is self and hub.reg.get('a').online
+
+    ws = IncomingWS()
+    ws.still_online = False
+    await hub.handle_connection(ws)
+    assert attempts == ['runtime_mode_result']
+    assert ws.still_online
+    assert hub.reg.get('a').last_status['state'] == 'playing'
+    assert not hub.reg.get('a').online  # Normal EOF still cleans up.

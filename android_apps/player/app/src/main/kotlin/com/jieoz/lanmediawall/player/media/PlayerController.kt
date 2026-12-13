@@ -40,6 +40,9 @@ class PlayerController(
     @Volatile private var imageView: ImageView? = null
     @Volatile private var lastError: String? = null
     private val thumbSeq = AtomicInteger(0)
+    // A snapshot is meaningful only for the exact paused load that requested it.
+    private val loadGeneration = java.util.concurrent.atomic.AtomicLong()
+    fun ownsLoad(token: Long): Boolean = loadGeneration.get() == token
     private val thumbnailFlight = ThumbnailSingleFlight()
     private val transitionState = VideoTransitionStateMachine()
     @Volatile private var loopOverlayJpeg: ByteArray? = null
@@ -70,6 +73,7 @@ class PlayerController(
         get() = videoBackend.onError
         set(value) {
             videoBackend.onError = { error ->
+                loadGeneration.incrementAndGet()
                 finishTransition(failed = true)
                 value?.invoke(error)
             }
@@ -145,22 +149,28 @@ class PlayerController(
     }
 
     /** Load a file/URL, seek, and stay paused — primes for a synced start. */
-    fun loadPaused(uri: String, seekMs: Long = 0, loop: Boolean = false) {
+    fun loadPaused(uri: String, seekMs: Long = 0, loop: Boolean = false): Long {
+        val token = loadGeneration.incrementAndGet()
         if (!loop) disarmLoopOverlay()
         hideImage()
         lastError = null
         videoBackend.loadPaused(uri, seekMs, loop)
+        return token
     }
 
     /** Load and start playing immediately (used for non-synced / advance). */
     fun loadAndPlay(uri: String, seekMs: Long = 0, loop: Boolean = false, preserveOverlay: Boolean = false) {
+        loadGeneration.incrementAndGet()
         if (!loop) disarmLoopOverlay()
         if (!preserveOverlay) hideImage()
         lastError = null
         videoBackend.loadAndPlay(uri, seekMs, loop)
     }
 
-    fun play() = videoBackend.play()
+    fun play() {
+        loadGeneration.incrementAndGet()
+        videoBackend.play()
+    }
     fun pause() = videoBackend.pause()
 
     /** §8.2: arm late-start compensation for the next synced [play] (see VideoBackend). */
@@ -176,6 +186,7 @@ class PlayerController(
      * cover the surface without first dropping to black.
      */
     fun showImage(path: String, itemId: String? = null) = runOnMain {
+        loadGeneration.incrementAndGet()
         disarmLoopOverlay()
         val iv = imageView ?: return@runOnMain
         val file = File(path.removePrefix("file://"))
@@ -222,12 +233,16 @@ class PlayerController(
     }
 
     fun stop() {
+        loadGeneration.incrementAndGet()
         disarmLoopOverlay()
         videoBackend.stop()
         hideImage()
     }
 
-    fun seekTo(ms: Long) = videoBackend.seekTo(ms)
+    fun seekTo(ms: Long) {
+        loadGeneration.incrementAndGet()
+        videoBackend.seekTo(ms)
+    }
 
     /** ExoPlayer/MediaPlayer volume is 0.0–1.0; protocol volume is 0–100. */
     fun setVolume(volume0to100: Int) =
@@ -429,6 +444,7 @@ class PlayerController(
     }
 
     fun release() {
+        loadGeneration.incrementAndGet()
         disarmLoopOverlay()
         videoBackend.release()
         runOnMain { imageView = null }

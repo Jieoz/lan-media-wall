@@ -196,8 +196,8 @@ class MediaPlayerVideoBackend(context: Context) : VideoBackend {
         loadStartedMs = SystemClock.elapsedRealtime()
 
         mp.setOnPreparedListener { onPrepared(it) }
-        mp.setOnCompletionListener { onCompletion() }
-        mp.setOnErrorListener { _, what, extra -> onErrorCb(what, extra) }
+        mp.setOnCompletionListener { if (player === it) onCompletion() }
+        mp.setOnErrorListener { owner, what, extra -> player !== owner || onErrorCb(what, extra) }
         mp.setOnInfoListener { owner, what, extra -> onInfo(owner, what, extra) }
         mp.setOnVideoSizeChangedListener { _, w, h ->
             metrics.onVideoSize(w, h)
@@ -301,6 +301,10 @@ class MediaPlayerVideoBackend(context: Context) : VideoBackend {
                 mp.seekTo(pendingSeekMs.toInt())
             } catch (t: Throwable) {
                 preparedSeekInProgress = false
+                if (!startWhenPrepared) {
+                    failLoad("prepare_seek", t)
+                    return
+                }
                 log("seek_fail ${t.javaClass.simpleName}")
             }
         }
@@ -476,7 +480,7 @@ class MediaPlayerVideoBackend(context: Context) : VideoBackend {
             positionMs = pos,
             durationMs = dur,
             isPlaying = isPlaying,
-            state = state.name.lowercase(),
+            state = if (state == State.PREPARED && preparedSeekInProgress) "seeking" else state.name.lowercase(),
             hasMedia = hasMedia,
             error = lastError,
         )

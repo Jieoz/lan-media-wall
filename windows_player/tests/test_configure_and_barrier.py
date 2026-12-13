@@ -413,7 +413,7 @@ def _seed_playlist(p, item_id="v1", type_="video", push_id="push-1"):
     # prepare/play_at only act when the payload echoes this exact push_id.
     pl = {"playlist_id": "pl1", "push_id": push_id, "items": [
         {"item_id": item_id, "type": type_, "url": "http://x/%s" % item_id}]}
-    p._resolve_playlist = lambda pid: pl if pid == "pl1" else None  # type: ignore
+    p.playlist = pl
 
 
 def test_barrier_defers_then_ready_when_cache_completes(tmp_path):

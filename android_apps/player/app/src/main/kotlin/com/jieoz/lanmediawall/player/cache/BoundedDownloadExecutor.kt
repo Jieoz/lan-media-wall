@@ -49,6 +49,13 @@ class BoundedDownloadExecutor(
         pending.containsKey(itemId) || active.containsKey(itemId)
     }
 
+    /** Promote only an existing task. A miss must never reserve a queue slot. */
+    fun promote(itemId: String): Boolean = synchronized(this) {
+        val queuedTask = pending[itemId] ?: return@synchronized false
+        if (background.remove(queuedTask)) foreground.addLast(queuedTask)
+        true
+    }
+
     @JvmOverloads
     fun submit(
         itemId: String,

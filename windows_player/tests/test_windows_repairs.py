@@ -349,3 +349,448 @@ def test_win11_regroup_reconnect_welcome_matches_status(player, handler):
         welcomes=[json.loads(a[0]) for a,kw in wire.sent if isinstance(a[0],str) and json.loads(a[0])['type']=='welcome']
         assert welcomes[-1]['payload']['group_id']==p.group_id==p.state.group_id=='new-group'
     asyncio.run(scenario())
+
+
+async def _visual(p, *types, **options):
+    from unittest.mock import Mock
+    p.ws = Wire()
+    p.mpv = Mock()
+    p.downloader.prefetch = Mock()
+    p.downloader.ready_path = lambda iid: f"cache-{iid}"
+    p.downloader.is_ready = lambda iid: p.downloader.ready_path(iid) is not None
+    job = dict(playlist_id="wall", push_id="push")
+    items = [dict(item_id=str(i), type=t, duration_ms=5000)
+             for i, t in enumerate(types)]
+    await p._on_message("playlist", dict(job, items=items, **options), {})
+    return job
+
+
+def _timers(monkeypatch):
+    timers = asyncio.Queue()
+
+    async def hold(delay):
+        release = asyncio.Event()
+        timers.put_nowait((delay, release))
+        await release.wait()
+
+    monkeypatch.setattr(M.asyncio, "sleep", hold)
+    return timers
+
+
+@pytest.mark.parametrize("resume", [None, {}, {"play_at": 1}],
+                         ids=["natural", "pause", "scheduled-resume"])
+def test_win12_image_dwell_advances_without_canceling_itself(player, monkeypatch, resume):
+    async def scenario():
+        p = player()
+        job = await _visual(p, "image", "image", loop_mode="all")
+        timers = _timers(monkeypatch)
+        now = 10.0
+        p._loop_time = lambda: now
+        await p._on_message("play_at", job, {})
+        await p._play_task
+        _, release = await timers.get()
+        dwell = p._dwell_task
+        if resume is not None:
+            now += 2
+            await p._on_message("pause", {}, {})
+            release.set()
+            await asyncio.gather(dwell, return_exceptions=True)
+            assert p.index == 0 and p.play_state == "paused"
+            assert p.mpv.show_image.call_count == 1
+            now += 100
+            await p._on_message("resume", resume, {})
+            if resume:
+                await p._resume_task
+            delay, release = await timers.get()
+            assert delay == pytest.approx(3)
+            dwell = p._dwell_task
+        release.set()
+        assert await asyncio.gather(dwell, return_exceptions=True) == [None]
+        assert p.index == p.state.last_task["index"] == 1
+        p.mpv.show_image.assert_called_with("cache-1")
+        assert p._dwell_task is not dwell and not p._dwell_task.done()
+        await p._on_message("stop", {}, {})
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("phase", ["discovery", "after-meta"])
+def test_win13_run_owns_thumbnail_loop_across_rebuild(player, monkeypatch, phase):
+    async def scenario():
+        p = player(thumbnail=dict(enabled=True, always_collect=True))
+        timers = _timers(monkeypatch)
+        probing = asyncio.Event()
+        release = threading.Event()
+        meta = asyncio.Event()
+        sent = asyncio.Event()
+        links = []
+
+        class Link:
+            connected = True
+
+            async def run(self):
+                await asyncio.Event().wait()
+
+            async def stop(self):
+                self.connected = False
+
+            async def send(self, kind, payload):
+                if kind == "thumb_meta" and self is links[0]:
+                    meta.set()
+                    await probing.wait()
+                return "sent"
+
+            async def send_binary(self, jpeg):
+                assert self is links[1] and jpeg == b"jpeg"
+                sent.set()
+
+        def discover():
+            if links:
+                p.loop.call_soon_threadsafe(probing.set)
+                assert release.wait(3)
+
+        def build(_):
+            links.append(Link())
+            return links[-1]
+
+        async def idle():
+            await asyncio.Event().wait()
+
+        p.start_os_subsystems = p._restart_discovery_only = lambda: None
+        p.status_loop = p.kiosk_loop = p.eof_watch_loop = idle
+        p.thumbnailer = type("Thumb", (), {"capture": lambda self: (1, b"jpeg")})()
+        p._discover_decision = discover
+        p._build_transport = build
+        owner = asyncio.create_task(p.run())
+        try:
+            _, tick = await timers.get()
+            if phase == "after-meta":
+                tick.set()
+                await meta.wait()
+            rebuilding = asyncio.create_task(p._rebuild_transport())
+            await probing.wait()
+            assert p.ws is None
+            tick.set()
+            next_tick = asyncio.create_task(timers.get())
+            await asyncio.wait([owner, next_tick], return_when=asyncio.FIRST_COMPLETED)
+            assert not owner.done(), owner.exception()
+            release.set()
+            await rebuilding
+            (await next_tick)[1].set()
+            await sent.wait()
+            assert not owner.done()
+        finally:
+            release.set()
+            owner.cancel()
+            await asyncio.gather(owner, return_exceptions=True)
+        assert p._ws_task is None or p._ws_task.done()
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def _ready(p):
+    return [a[1]["ready"] for a, _ in p.ws.sent if a[0] == "ready"]
+
+
+@pytest.mark.parametrize("barrier", [True, False])
+def test_win14_ready_requires_every_playlist_item(player, barrier):
+    async def scenario():
+        p = player()
+        job = await _visual(p, "image", "video", "image")
+        missing = {"0", "2"}
+        p.downloader.ready_path = lambda iid: None if iid in missing else "cache-" + iid
+        p.downloader.prefetch.reset_mock()
+        await p._on_message("prepare", dict(job, start_index=1, prefetch=barrier,
+                                            prepare_id="id", seek_ms=800), {})
+        assert _ready(p) == ([] if barrier else [False])
+        p.mpv.play_paused.assert_not_called()
+        assert {i["item_id"] for c in p.downloader.prefetch.call_args_list
+                for i in c.args[0]} == missing
+        if barrier:
+            missing.clear()
+            await asyncio.wait_for(p._barrier_task, 2)
+            assert _ready(p) == [True]
+            p.mpv.play_paused.assert_called_once_with("cache-1", seek_ms=800)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fault", ["missing", "load", "wrong-file", "unseekable",
+                                  "seek", "seeking", "wrong-position", "ok"])
+def test_win15_ready_follows_mpv_load_and_seek(player, monkeypatch, fault):
+    import mpv_controller as ipc
+    from types import SimpleNamespace
+
+    async def scenario():
+        p = player()
+        job = await _visual(p, "video")
+        p.mpv = None if fault == "missing" else ipc.MpvController("unused")
+        clock = iter(range(1000))
+        monkeypatch.setattr(ipc, "time", SimpleNamespace(
+            monotonic=lambda: next(clock), time=lambda: next(clock), sleep=lambda _: None))
+        calls = []
+
+        def command(*args, **kwargs):
+            calls.append(args)
+            if (args[0] == "loadfile" and fault == "load" or
+                    args[0] == "seek" and fault == "seek"):
+                raise ipc.MpvIPCError("decoder error")
+            if args[0] == "get_property":
+                return {"seekable": fault != "unseekable", "pause": True,
+                        "path": "old" if fault == "wrong-file" else "cache-0",
+                        "duration": 12, "seeking": fault == "seeking",
+                        "time-pos": 0 if fault == "wrong-position" else 2.5}[args[1]]
+
+        if p.mpv is not None:
+            p.mpv._command = command
+        await p._on_message("prepare", dict(job, seek_ms=2500), {})
+        assert _ready(p) == [fault == "ok"]
+        if fault == "ok":
+            assert ("seek", 2.5, "absolute", "exact") in calls
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("case", ["old-play", "old-prepare", "stopped", "stale-stop",
+                                 "parked-stop", "stale-barrier", "reconnect"])
+def test_win16_only_active_push_owns_playback(player, case):
+    async def scenario():
+        p = player()
+        old = await _visual(p, "image")
+        job = dict(playlist_id="current", push_id="new")
+        replacement = dict(job, items=[dict(item_id="new-image", type="image")])
+        if case == "parked-stop":
+            await p._on_message("prepare", job, {})
+            await p._on_message("stop", {}, {})
+        await p._on_message("playlist", replacement, {})
+        if case == "parked-stop":
+            assert _ready(p) == []
+        elif case == "stale-stop":
+            await p._on_message("play_at", job, {})
+            await p._play_task
+            await p._on_message("stop", old, {})
+            assert p.play_state == "playing"
+            p.mpv.stop.assert_not_called()
+        elif case in ("stale-barrier", "reconnect"):
+            cached = p.downloader.ready_path
+            p.downloader.ready_path = lambda _: None
+            await p._on_message("prepare", dict(job, prefetch=True), {})
+            barrier = p._barrier_task
+            if case == "stale-barrier":
+                await p._on_message("prepare", dict(job, push_id="other"), {})
+            else:
+                p.ws = Wire()
+            p.downloader.ready_path = cached
+            await asyncio.gather(barrier, return_exceptions=True)
+            assert _ready(p) == ([True] if case == "stale-barrier" else [])
+        else:
+            if case == "stopped":
+                await p._on_message("stop", {}, {})
+            kind = "prepare" if case == "old-prepare" else "play_at"
+            await p._on_message(kind, job if case == "stopped" else old, {})
+            if p._play_task:
+                await p._play_task
+            assert p.playlist == replacement and _ready(p) == []
+            assert p.state.last_task is None
+            p.mpv.show_image.assert_not_called()
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("case", ["stale-play", "stale-stop", "epoch", "reprime",
+                                 "failed", "next", "duplicate", "early"])
+def test_win17_sync_rotation_within_push(player, case):
+    async def scenario():
+        p = player()
+        job = await _visual(p, "video", "image", loop_mode="one", sync=True)
+        old = dict(job, sync_session_id="s1")
+        current = dict(job, sync_session_id="s2")
+        await p._on_message("prepare", dict(old, prepare_id="prep1"), {})
+        if case == "failed":
+            p.mpv.play_paused.side_effect = OSError()
+        if case == "early":
+            p.downloader.ready_path = lambda iid: "video" if iid == "0" else None
+        await p._on_message("prepare", dict(current, prepare_id="prep2", prefetch=True), {})
+        p.mpv.reset_mock()
+        await p._on_message("play_at", old if case == "stale-play" else current, {})
+        if p._play_task:
+            await p._play_task
+        if case in ("stale-play", "failed", "early"):
+            p.mpv.set_pause.assert_not_called()
+            assert p.state.last_task is None
+            return
+        assert p.play_state == "playing"
+        if case == "epoch":
+            assert p._loop_sync["session_id"] == "s2"
+        elif case == "reprime":
+            p.mpv.play_paused.assert_not_called()
+        elif case == "duplicate":
+            await p._on_message("play_at", current, {})
+            await p._play_task
+            p.mpv.set_pause.assert_called_once_with(False)
+        elif case == "stale-stop":
+            await p._on_message("stop", old, {})
+            assert p.play_state == "playing"
+        elif case == "next":
+            await p._on_message("next", {}, {})
+            assert p.index == 1 and p._loop_sync is None
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("mode", ["ws", "wss", "persisted", "yaml"])
+def test_win18_explicit_broker_endpoint_and_snapshot(player, monkeypatch, mode):
+    from unittest.mock import Mock
+    cfg = player().cfg
+    args = []
+    if mode == "persisted":
+        C.PersistentState.load(cfg.state_dir).commit_transport(
+            mode="broker", host="wall.invalid", port=9443, use_wss=True)
+    elif mode == "yaml":
+        cfg.raw["topology"]["auto"] = False
+        cfg.raw["broker"].update(host="wall.invalid", wss_port=9443, use_wss=True)
+    else:
+        args = ["--pair", f"lmw://pair?host=wall.invalid&port=9443&wss={int(mode == 'wss')}"]
+    probe = Mock(return_value=None)
+    monkeypatch.setattr(M.discovery_probe_mod, "probe_for_broker", probe)
+    monkeypatch.setattr(C, "load_config", lambda _: cfg)
+    async def inspect(p):
+        decision = p._discover_decision()
+        probe.assert_not_called()
+        client = p._build_transport(decision)
+        expected = "ws" if mode == "ws" else "wss"
+        assert client.url == f"{expected}://wall.invalid:9443" == p.cfg.broker_url
+        assert p._config_snapshot()["transport"] == dict(
+            transport_mode="broker", auto_discovery=False, broker_host="wall.invalid",
+            broker_port=9443, use_wss=mode != "ws")
+
+    monkeypatch.setattr(M.Player, "run", inspect)
+    assert M.main(args) == 0
+
+
+@pytest.mark.parametrize("case", ["stop", "replace", "reused-id", "offline-tail", "restart"])
+def test_win19_restore_only_current_verified_workload(player, case):
+    from unittest.mock import Mock
+
+    async def scenario():
+        p = player()
+        p.ws = Wire()
+        p.mpv = Mock()
+        p.downloader.prefetch = Mock()
+        items = []
+        for iid in ("first", "second"):
+            data = iid.encode()
+            item = dict(item_id=iid, name=iid + ".jpg", type="image", size=len(data),
+                        sha256=hashlib.sha256(data).hexdigest())
+            p.downloader.local_path(item).write_bytes(data)
+            items.append(item)
+        job = dict(playlist_id="wall", push_id="original")
+        p.state.store_playlist(dict(job, items=items))
+        p.state.set_last_task(dict(job, index=0))
+        replacement = dict(job, push_id="replacement", items=items[::-1])
+        if case == "restart":
+            await p._on_message("playlist", dict(job, items=items), {})
+            p.downloader.restore_cached(items)
+            await p._on_message("play_at", job, {})
+            await p._play_task
+            await p._on_message("playlist", replacement, {})
+            p = player()
+            p.mpv = Mock()
+            await p._resume_last()
+        elif case == "reused-id":
+            await p._on_message("playlist", replacement, {})
+            await p._on_message("resume_last", {}, {})
+        elif case == "offline-tail":
+            await p._on_message("resume_last", {}, {})
+            await p._on_message("next", {}, {})
+            p.mpv.show_image.assert_called_with(str(p.downloader.local_path(items[1])))
+            return
+        else:
+            entered = asyncio.Event()
+            release = threading.Event()
+            loop = asyncio.get_running_loop()
+            restore = p.downloader.restore_cached
+
+            def held_restore(batch):
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(3)
+                restore(batch)
+
+            p.downloader.restore_cached = held_restore
+            restoring = asyncio.create_task(p._on_message("resume_last", {}, {}))
+            try:
+                await entered.wait()
+                if case == "stop":
+                    await p._on_message("stop", {}, {})
+                else:
+                    await p._on_message("playlist", replacement, {})
+            finally:
+                release.set()
+            await restoring
+        p.mpv.show_image.assert_not_called()
+        assert p.play_state == "idle" and p._dwell_task is None
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+@pytest.mark.parametrize("source", ["eof", "dwell"])
+def test_win20_stop_wins_inflight_progression(player, monkeypatch, source):
+    async def scenario():
+        p = player()
+        job = await _visual(p, "video" if source == "eof" else "image", "image")
+        timers = _timers(monkeypatch)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original = p._mpv
+
+        async def held(fn, *args, **kwargs):
+            if fn == "snapshot" or (fn == "show_image" and args == ("cache-1",)):
+                entered.set()
+                await release.wait()
+                return {"eof": True}
+            return await original(fn, *args, **kwargs)
+
+        p._mpv = held
+        await p._on_message("play_at", job, {})
+        await p._play_task
+        worker = asyncio.create_task(p.eof_watch_loop()) if source == "eof" else p._dwell_task
+        (await timers.get())[1].set()
+        await entered.wait()
+        await p._on_message("stop", {}, {})
+        release.set()
+        if source == "eof":
+            await timers.get()
+            worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        assert p.play_state == "idle" and p.state.last_task is None
+        assert p._dwell_task is None
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("stage", ["waiting", "play_paused", "set_pause", "show_image"])
+def test_win21_recovery_follows_successful_start(player, stage):
+    async def scenario():
+        p = player()
+        job = await _visual(p, "image", "image" if stage == "show_image" else "video")
+        await p._on_message("play_at", job, {})
+        await p._play_task
+        saved = dict(p.state.last_task)
+        assert saved["index"] == 0
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def wait_for_start(_):
+            entered.set()
+            await release.wait()
+
+        if stage == "waiting":
+            p._await_local = wait_for_start
+        else:
+            getattr(p.mpv, stage).side_effect = OSError("no IPC reply")
+        await p._on_message("play_at", dict(job, start_index=1), {})
+        if stage == "waiting":
+            await entered.wait()
+            assert p.state.last_task == saved
+            release.set()
+        await p._play_task
+        if stage == "waiting":
+            assert p.state.last_task["index"] == 1 and p.play_state == "playing"
+        else:
+            assert p.state.last_task == saved
+            assert p.play_state != "playing" and p._dwell_task is None
+    asyncio.run(asyncio.wait_for(scenario(), 3))

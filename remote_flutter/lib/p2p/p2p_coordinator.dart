@@ -180,12 +180,17 @@ class P2pCoordinator {
   void setPeers(Iterable<P2pPeer> peers) {
     if (_disposed) return;
     final nextByEndpoint = {for (final p in peers) _endpoint(p): p};
+    var removed = false;
     // 断开端点不再出现的对端(用当前实际 key 断,兼容已重绑定的连接)。
     for (final key in _links.keys.toList()) {
       final peer = _peers[key];
       final ep = peer == null ? null : _endpoint(peer);
-      if (ep == null || !nextByEndpoint.containsKey(ep)) _disconnect(key);
+      if (ep == null || !nextByEndpoint.containsKey(ep)) {
+        _disconnect(key);
+        removed = true;
+      }
     }
+    if (removed) _emitWall();
     // 端点不再出现、但仍挂着待重连的对端（断线后正退避重拨中，已不在 _links）：
     // 一并清掉，避免对「发现列表已移除的设备」孤儿式无限重连。
     for (final key in _peers.keys.toList()) {
@@ -394,6 +399,7 @@ class P2pCoordinator {
   /// 主动断开（对端从发现列表消失）：这是「不再期望连接」，因此清 peer + 退避 +
   /// 待重连定时器，绝不重连（否则会和 setPeers 的意图打架、拨一台已被移除的设备）。
   void _disconnect(String deviceId, {bool removeStatus = false}) {
+    cancelSyncForTargets({deviceId});
     _subs.remove(deviceId)?.cancel();
     final link = _links.remove(deviceId);
     _upgraded.remove(link);
@@ -475,6 +481,7 @@ class P2pCoordinator {
       _log('忽略旧连接关闭 $deviceId：replacement 仍为当前连接');
       return;
     }
+    cancelSyncForTargets({deviceId});
     final wasConnected = _verified.remove(link);
     _upgraded.remove(link);
     final peer = _peers[deviceId];
@@ -536,6 +543,13 @@ class P2pCoordinator {
     // GroupExpander 用的 device_id 归一到同一命名空间。归一后:组扇出求交集正常命中、
     // 握手会话目标集用真实 id → ready 匹配成功 → play_at 正常下发(不再黑屏)。
     final deviceId = _maybeRebind(arrivalKey, env);
+    if ((env.type == 'cache_cleanup_result' || env.type == 'cache_inventory_result') &&
+        (!_verified.contains(link) || env.from != 'player:$deviceId' ||
+            env.payload['device_id'] != deviceId ||
+            (env.to != 'controller' && env.to != codec.fromAddress))) {
+      _log('丢弃目标或设备身份不符的缓存结果($deviceId)');
+      return;
+    }
     if ((env.type == 'welcome' || env.type == 'status') && realId != null) {
       _verified.add(link);
       _reconnectBackoff.remove(arrivalKey);
@@ -555,7 +569,10 @@ class P2pCoordinator {
         }
         break;
       case 'status':
-        aggregator.mergeStatus(DeviceStatus.fromMap(env.payload), seenAt: _now());
+        // A direct status is itself a live observation for older players that
+        // omit online. An explicit false must still exclude a group recipient.
+        aggregator.mergeStatus(DeviceStatus.fromMap({'online': true, ...env.payload}),
+            seenAt: _now());
         _confirmGroupDeletion(deviceId, env.payload['group_id'], link);
         _emitWall();
         break;
@@ -609,12 +626,10 @@ class P2pCoordinator {
         );
         break;
       case 'cache_cleanup_result':
-        // §27: P2P 直连,播放端只对发起的控制端回结果。缺省 device_id 回落到连接归一
-        // 后的 deviceId,与其它回帧一致,再汇入 WallState 的同一归约器。
-        onCacheCleanupResult?.call(_withDevice(env.payload, deviceId));
+        onCacheCleanupResult?.call(env.payload);
         break;
       case 'cache_inventory_result':
-        onCacheInventoryResult?.call(_withDevice(env.payload, deviceId));
+        onCacheInventoryResult?.call(env.payload);
         break;
       case 'config_patch_result':
         onConfigPatchResult?.call(_withDevice(env.payload, deviceId));
@@ -651,6 +666,12 @@ class P2pCoordinator {
 
   // ---- 出站（客户端侧扇出，§14.3 路由）----
 
+  Set<String> resolveTargets(String to) {
+    final devices = aggregator.snapshot(serverTime: clock.serverTime()).devices;
+    return GroupExpander.expand(to, devices: devices.where((d) => d.online),
+        connected: connectedIds).toSet();
+  }
+
   /// 把一条命令按 `to` 地址在客户端侧扇出（group→逐成员；player→单条；all→全体）。
   /// payload 由调用方按 §6/§9 构造（与 broker 模式同一套 [Commands]）。
   /// 返回成功写入活连接的精确设备集合；不是设备执行 ACK。
@@ -664,20 +685,21 @@ class P2pCoordinator {
       }
     }
     if (_handleLocalGroupCommand(type, payload)) return const {'broker'};
-    final devices = aggregator.snapshot(serverTime: clock.serverTime()).devices;
-    final targets = GroupExpander.expand(
-      to,
-      devices: devices,
-      connected: connectedIds,
-    ).toSet();
+    final targets = resolveTargets(to);
     if (targets.isEmpty) {
+      final devices = aggregator.snapshot(serverTime: clock.serverTime()).devices;
       _log('send($type) 无目标（to=$to, connected=${connectedIds.toList()}, '
           'devices=${devices.map((d) => "${d.deviceId}@grp=\"${d.groupId}\"").toList()}）');
       return const {};
     }
     final delivered = <String>{};
-    for (final id in targets) {
-      if (_sendTo(id, type, to: 'player:$id', payload: payload)) delivered.add(id);
+    try {
+      for (final id in targets) {
+        if (_sendTo(id, type, to: 'player:$id', payload: payload)) delivered.add(id);
+      }
+    } finally {
+      // A later write failure must not re-arm a player already stopped.
+      if (type == 'stop') cancelSyncForTargets(delivered);
     }
     // 扇出结果汇总:delivered 是「写入活连接」的目标数,不是设备执行 ACK。若
     // delivered<targets,说明部分目标连接已断 —— 和「推送成功但黑屏」是两回事,日志里区分开。
@@ -846,13 +868,7 @@ class P2pCoordinator {
         aggregator.snapshot(serverTime: clock.serverTime()).devices;
     // §9.4b 单台推送:targets 锁到这一台(仍要求它已直连),不走 group 展开,
     // 单设备目标只允许精确命中这一台，无法命中时返回零投递。
-    var targets = (deviceId != null && deviceId.isNotEmpty)
-        ? (connectedIds.contains(deviceId) ? {deviceId} : <String>{})
-        : GroupExpander.expand(
-            'group:$groupId',
-            devices: devices,
-            connected: connectedIds,
-          ).toSet();
+    final targets = resolveTargets(deviceId == null ? 'group:$groupId' : 'player:$deviceId');
     // §诊断:targets 为空是"点了推送盒子没反应"的头号原因。把决定 targets 的三个
     // 值原样打出来,一眼看出到底是 groupId 对不上、还是 connected 不含它。
     _log('startSync gid="$groupId" '

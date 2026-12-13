@@ -65,6 +65,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.CancellationException
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicLong
 
@@ -109,6 +111,7 @@ class PlayerService : Service() {
     @Volatile private var musicFailures = emptySet<String>()
     private val musicQueue = MusicQueue()
     private val modeGeneration = AtomicLong(0L)
+    @Volatile private var musicStopped = false
     @Volatile private var audioMaster = true
     @Volatile private var controllerPresent = false
     // §27 last-cleanup bookkeeping for the §26 summary (at-ms, error string).
@@ -118,6 +121,8 @@ class PlayerService : Service() {
      *  journal so a repeated destructive request_id returns its terminal result
      *  and never deletes twice. Built lazily on first cache request. */
     private var cleanupObj: CacheCleanup? = null
+    // Dwell expiry commits a playlist index, while playlist replacement cancels
+    // dwell. Both transitions and cleanup's generation check need one monitor.
     private val cacheGenerationLock = Any()
     /** §6.4 bounded per-item extraction attempts. Successful bytes move into the
      *  permanent in-memory cache; repeated decoder failures stop after the policy
@@ -137,7 +142,13 @@ class PlayerService : Service() {
     private val prepareWaiter = AtomicReference<Job?>(null)
     /** playlist/prepare race: park prepare until matching push_id is adopted. */
     @Volatile private var pendingPrepare: PendingPreparePolicy.Parked? = null
-    private val pendingPreparePayload = AtomicReference<Json.Obj?>(null)
+    private data class PrepareCommand(val payload: Json.Obj, val ackOf: String)
+    private val pendingPreparePayload = AtomicReference<PrepareCommand?>(null)
+    private data class PrimedVideo(
+        val owner: PlayerController, val load: Long, val playlistId: String, val pushId: String?,
+        val itemId: String, val path: String, val seekMs: Long, val loop: Boolean,
+    )
+    private val primedVideo = AtomicReference<PrimedVideo?>(null)
     private val pendingPrepareToken = AtomicLong(0L)
     /** Multi-item ALL carousel epoch on the master clock (not local EOF). */
     @Volatile private var activeCarousel: ActiveCarouselSync? = null
@@ -145,7 +156,6 @@ class PlayerService : Service() {
     /** §6.3 carousel: pending "hold this image for duration_ms, then advance"
      *  timer. Cancelled by any new prepare/play_at/advance/stop. */
     private val dwellTimer = AtomicReference<Job?>(null)
-    private val dwellLock = Any()
     private var dwellGeneration = 0L
     private var dwellDeadlineMs: Long? = null
     private var pausedDwellMs: Long? = null
@@ -246,21 +256,18 @@ class PlayerService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundWithNotification()
         acquireLocks()
-        startSubsystems()
+        if (!started || intent?.action == ACTION_RECONNECT) startSubsystems()
         return START_STICKY
     }
 
     private fun startSubsystems() {
-        if (started) return
-        started = true
-        // watchdog + resume_last don't need the link — start them immediately so
-        // the screen shows the last task ASAP after a (re)boot (§10/§11).
-        scope.launch { watchdogLoop() }
-        scope.launch { resumeLast() }
-        // Every newly activated Player reconciles the daemon embedded in its own
-        // APK immediately. Do not defer this until the next update_app command:
-        // that leaves legacy boxes running stale privileged code indefinitely.
-        scope.launch(Dispatchers.IO) { startupDaemonReconciler.runOnce() }
+        if (!started) {
+            started = true
+            scope.launch { watchdogLoop() }
+            launchRestore()
+            // Reconcile the embedded daemon only once per service lifetime.
+            scope.launch(Dispatchers.IO) { startupDaemonReconciler.runOnce() }
+        }
         // §14.5: choose + build the transport off the main thread (the discovery
         // probe blocks), then start the link and the loops that talk to it.
         scope.launch {
@@ -472,8 +479,7 @@ class PlayerService : Service() {
         serviceDestroyed = true
         activeUpdaters.forEach { it.cancel() }
         cancelDwell()
-        prepareGeneration.cancel()
-        prepareWaiter.getAndSet(null)?.cancel()
+        cancelPrepare()
         cancelLoopBoundarySync("service_destroy")
         super.onDestroy()
         scope.cancel()
@@ -940,7 +946,7 @@ class PlayerService : Service() {
             "set_runtime_mode" -> { hSetRuntimeMode(payload); return }
             "restore_runtime_mode" -> { hRestoreRuntimeMode(payload); return }
             "playlist" -> hPlaylist(payload)
-            "prepare" -> hPrepare(payload)
+            "prepare" -> { hPrepare(payload, env.msgId); return }
             "play_at" -> hPlayAt(payload)
             "pause" -> hPause(payload)
             "resume" -> hResume(payload)
@@ -959,7 +965,7 @@ class PlayerService : Service() {
             "transport_configure" -> hTransportConfigure(payload)
             "rotate_device_key" -> hRotateDeviceKey(payload, env)
             "update_app" -> hUpdateApp(payload, env)
-            "resume_last" -> scope.launch { resumeLast() }
+            "resume_last" -> launchRestore(explicit = true)
             "welcome" -> hWelcome(payload, generation)
             "controller_presence" -> hControllerPresence(payload)
             else -> return
@@ -1103,9 +1109,8 @@ class PlayerService : Service() {
      * collapse prev/next to the last item. The merged sequence is persisted
      * verbatim under the frame's playlist_id so restart restores order+index.
      */
-    private fun hPlaylist(payload: Json.Obj) {
-        var unparkPayload: Json.Obj? = null
-        synchronized(cacheGenerationLock) {
+    private fun hPlaylist(payload: Json.Obj): Unit = synchronized(cacheGenerationLock) {
+        var unparkPayload: PrepareCommand? = null
         val incoming = Playlist.fromJson(payload) ?: return
         val mode = PlaylistOps.Mode.parse(payload["mode"].asString())
         // §6.3a: empty REPLACE means "clear and stop". Persisting an empty
@@ -1136,9 +1141,8 @@ class PlayerService : Service() {
             newIndex = merged.index
             scheduledStart.getAndSet(null)?.cancel()
             restoreTask.getAndSet(null)?.cancel()
-            // prepareGeneration cancelled after pending-prepare decision below so a
-            // same-tick prepare parked for this push_id is not killed by replace.
-            prepareWaiter.getAndSet(null)?.cancel()
+            // Cancel the active waiter but retain a matching parked command until adoption.
+            cancelPrepare()
             cancelDwell()
             cancelLoopBoundarySync("playlist_replace")
             activeCarousel = null
@@ -1163,7 +1167,6 @@ class PlayerService : Service() {
         } else if (mode != PlaylistOps.Mode.APPEND) {
             pendingPrepare = null
             pendingPreparePayload.set(null)
-            prepareGeneration.cancel()
         }
         // §6 假闪存:投送新内容后、拉新媒体之前,先回收不再被任何近期 playlist 引用的
         // 旧媒体,给真实颗粒腾余量(prefetch 内部还会做配额 LRU + 写前探针)。
@@ -1176,9 +1179,9 @@ class PlayerService : Service() {
                 if (batch.isNotEmpty()) downloader.prefetch(batch)
             }
         }
-        }
-        // Outside the lock: re-enter prepare with the parked payload.
-        unparkPayload?.let { hPrepare(it) }
+        // Keep the original command identity through adoption. Stop or a later
+        // prepare must not slip between removing and re-entering a parked one.
+        unparkPayload?.let { hPrepare(it.payload, it.ackOf) }
     }
 
 
@@ -1284,7 +1287,7 @@ class PlayerService : Service() {
         }, to = "controller")
     }
 
-    private fun applyRuntimeMode(target: PlaybackMode?, restore: Boolean) {
+    private fun applyRuntimeMode(target: PlaybackMode?, restore: Boolean): Unit = synchronized(cacheGenerationLock) {
         val generation = cancelMediaOwners(if (restore) "mode_restore" else "mode_set")
         val actual = if (restore) runtimeModeState.restore()
             else runtimeModeState.setMode(target ?: PlaybackMode.VISUAL)
@@ -1301,17 +1304,17 @@ class PlayerService : Service() {
                 MainActivity.instance?.showIdle()
                 scope.launch { playNextMusic(generation) }
             }
-            PlaybackMode.VISUAL -> scope.launch { resumeLast() }
+            PlaybackMode.VISUAL -> launchRestore()
         }
         logEvent("runtime_mode mode=${actual.wire} previous=${runtimeModeState.previousActive.wire} generation=$generation")
     }
 
-    private fun cancelMediaOwners(reason: String): Long {
+    private fun cancelMediaOwners(reason: String): Long = synchronized(cacheGenerationLock) {
         val generation = modeGeneration.incrementAndGet()
+        musicStopped = reason == "stop" && runtimeModeState.current == PlaybackMode.MUSIC
         scheduledStart.getAndSet(null)?.cancel()
         restoreTask.getAndSet(null)?.cancel()
-        prepareGeneration.cancel()
-        prepareWaiter.getAndSet(null)?.cancel()
+        cancelPrepare()
         cancelDwell()
         pendingPrepare = null
         pendingPreparePayload.set(null)
@@ -1323,7 +1326,7 @@ class PlayerService : Service() {
         // "now playing" pointer clears, so a later prev still has somewhere to go.
         musicQueue.adopt(null)
         playState = "idle"
-        return generation
+        generation
     }
 
     /**
@@ -1338,7 +1341,14 @@ class PlayerService : Service() {
         if (generation != modeGeneration.get() || runtimeModeState.current != PlaybackMode.MUSIC) return
         // Rebuild the union before the very first source choice (also on mode switch).
         withContext(Dispatchers.IO) { updateCacheProtection(playlist) }
-        if (generation != modeGeneration.get() || runtimeModeState.current != PlaybackMode.MUSIC) return
+        commitMusicLoad(generation, delta)
+    }
+
+    // Stop and the final owner check + decoder dispatch must be ordered together.
+    // Do not hold this monitor while the IO dispatcher verifies cached files.
+    private fun commitMusicLoad(generation: Long, delta: Int): Unit = synchronized(cacheGenerationLock) {
+        if (serviceDestroyed || musicStopped || generation != modeGeneration.get() ||
+            runtimeModeState.current != PlaybackMode.MUSIC) return
         val pl = musicPlaylist
         val candidates = pl?.items?.filterNot { it.itemId in musicFailures } ?: emptyList()
         val candidateIds = candidates.map { it.itemId }
@@ -1377,8 +1387,9 @@ class PlayerService : Service() {
         // so any download at that moment is heard as a gap. In shuffle mode the
         // pick isn't predictable, so warm the candidate set instead — music
         // playlists are small and prefetch is idempotent + LRU-bounded.
+        val ahead = musicQueue.peekNext(candidateIds)
         scope.launch(Dispatchers.IO) {
-            val ahead = musicQueue.peekNext(candidateIds)
+            if (generation != modeGeneration.get()) return@launch
             val warm = if (ahead != null) candidates.filter { it.itemId == ahead } else candidates
             if (warm.isNotEmpty()) downloader.prefetch(warm)
         }
@@ -1392,8 +1403,7 @@ class PlayerService : Service() {
         val activePlaylistId = playlist?.playlistId
         scheduledStart.getAndSet(null)?.cancel()
         restoreTask.getAndSet(null)?.cancel()
-        prepareGeneration.cancel()
-        prepareWaiter.getAndSet(null)?.cancel()
+        cancelPrepare()
         cancelDwell()
         pendingPrepare = null
         pendingPreparePayload.set(null)
@@ -1459,7 +1469,7 @@ class PlayerService : Service() {
     }
 
     // --- §9.1 prepare -------------------------------------------------
-    private fun hPrepare(payload: Json.Obj) {
+    private fun hPrepare(payload: Json.Obj, ackOf: String): Unit = synchronized(cacheGenerationLock) {
         if (runtimeModeState.current != PlaybackMode.VISUAL) return
         val pid = payload["playlist_id"].asString()
         val groupId = payload["group_id"].asString()
@@ -1485,8 +1495,9 @@ class PlayerService : Service() {
             PendingPreparePolicy.Decision.PARK -> {
                 // Controller fires playlist+prepare in the same tick; parking
                 // keeps the barrier alive until hPlaylist adopts the push_id.
+                cancelPrepare()
                 val token = pendingPrepareToken.incrementAndGet()
-                pendingPreparePayload.set(payload)
+                pendingPreparePayload.set(PrepareCommand(payload, ackOf))
                 pendingPrepare = PendingPreparePolicy.Parked(
                     playlistId = pid ?: "",
                     pushId = pushId ?: "",
@@ -1509,95 +1520,112 @@ class PlayerService : Service() {
         // A fresh adopted prepare supersedes any parked race entry.
         pendingPrepare = null
         pendingPreparePayload.set(null)
-        var ready = false
-        cancelDwell() // §6.3: a new session voids any dwell
+        cancelDwell()
         cancelLoopBoundarySync("prepare")
-        prepareWaiter.getAndSet(null)?.cancel() // stale prepare cannot prime/send ready
+        scheduledStart.getAndSet(null)?.cancel()
+        restoreTask.getAndSet(null)?.cancel()
         val generation = prepareGeneration.replace()
-        if (startIndex in pl.items.indices) {
-            val item = pl.items[startIndex]
-            synchronized(cacheGenerationLock) {
-                playlist = pl
-                index = startIndex
-                updateCacheProtection(pl)
-            }
-            if (downloader.isReady(item.itemId)) {
-                val readyFile = downloader.readyPath(item.itemId)
-                val path = readyFile?.absolutePath
-                if (path != null) {
-                    prepareGeneration.runIfCurrent(generation) {
-                        readyFile.let { downloader.touch(it) }
-                        // §6.1: an image has no decoder to prime — it's shown at the
-                        // sync instant (play_at → scheduledStart). A video primes
-                        // paused so play_at just flips playWhenReady on.
-                        if (item.type != "image") {
-                            controllerRef?.loadPaused(path, seekMs, singleLoop(pl))
-                        }
-                        playState = "buffering"
-                        ready = true
-                        sendReady(pid, groupId, prepareId, true)
-                    }
-                    if (ready) return
-                }
-            } else if (prefetchBarrier) {
-                // §21 栅栏:后台等缓存完成再回 ready,不阻塞消息循环。
-                downloader.prefetchForeground(item)
-                val waiter = scope.launch {
-                    awaitCacheThenReady(generation, pid, groupId, prepareId, item, seekMs,
-                        pl, barrierTimeoutMs)
-                }
-                prepareWaiter.set(waiter)
+        prepareWaiter.getAndSet(null)?.cancel()
+        primedVideo.set(null)
+        val item = pl.items.getOrNull(startIndex)
+        if (item == null) {
+            sendReady(pid, groupId, prepareId, ackOf, false)
+            return
+        }
+        playlist = pl
+        index = startIndex
+        updateCacheProtection(pl)
+        val cached = downloader.readyPath(item.itemId)
+        if (cached == null) {
+            downloader.prefetchForeground(item)
+            if (!prefetchBarrier) {
+                sendReady(pid, groupId, prepareId, ackOf, false)
                 return
-            } else {
-                downloader.prefetchForeground(item) // promote current item; report not-ready
             }
         }
-        // §9.1: echo prepare_id + group_id back so broker matches the session.
-        sendReady(pid, groupId, prepareId, ready)
+        // Share one deadline between the cache barrier and the actual decoder prime.
+        val waiter = scope.launch {
+            var prime: PrimedVideo? = null
+            val ready = try {
+                withTimeoutOrNull(barrierTimeoutMs) {
+                    var file = cached
+                    while (file == null) {
+                        file = downloader.readyPath(item.itemId)
+                        if (file == null) delay(500)
+                    }
+                    downloader.touch(file)
+                    if (item.type == "image") return@withTimeoutOrNull true
+                    val ctl = controllerRef ?: return@withTimeoutOrNull false
+                    prime = primeVideo(generation, ctl, pl, item, file.absolutePath, seekMs)
+                    prime != null
+                } == true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                logEvent("prepare_failed item=${item.itemId} reason=${e.javaClass.simpleName}")
+                false
+            }
+            prepareGeneration.runIfCurrent(generation) {
+                val video = prime
+                val ok = ready && downloader.isReady(item.itemId) &&
+                    (item.type == "image" || (video != null && video.owner === controllerRef &&
+                        video.owner.ownsLoad(video.load)))
+                if (ok) {
+                    primedVideo.set(video)
+                    playState = "buffering"
+                }
+                sendReady(pid, groupId, prepareId, ackOf, ok)
+            }
+        }
+        prepareWaiter.set(waiter)
     }
 
-    /** §9.1 ready 上报:回带 prepare_id + group_id 供 broker/协调端匹配会话。 */
+    /** Submit on main so an old READY snapshot cannot satisfy a posted load. */
+    private suspend fun primeVideo(generation: Long, ctl: PlayerController, pl: Playlist,
+                                   item: MediaItem, path: String, seekMs: Long): PrimedVideo? =
+        withContext(Dispatchers.Main.immediate) {
+            val loop = singleLoop(pl)
+            var token = -1L
+            if (!prepareGeneration.runIfCurrent(generation) {
+                    if (ctl === controllerRef) token = ctl.loadPaused(path, seekMs, loop)
+                }) return@withContext null
+            while (ctl === controllerRef && ctl.ownsLoad(token) && prepareGeneration.isCurrent(generation)) {
+                val snapshot = ctl.snapshot()
+                if (snapshot.error != null || snapshot.isPlaying) return@withContext null
+                if (snapshot.hasMedia && (snapshot.state == "ready" || snapshot.state == "prepared")) {
+                    return@withContext PrimedVideo(ctl, token, pl.playlistId, pl.pushId,
+                        item.itemId, path, seekMs, loop)
+                }
+                delay(50)
+            }
+            null
+        }
+
+    private fun cancelPrepare() {
+        prepareGeneration.cancel()
+        prepareWaiter.getAndSet(null)?.cancel()
+        primedVideo.set(null)
+    }
+
     private fun sendReady(pid: String?, groupId: String?, prepareId: String?,
-                          ready: Boolean) {
-        link?.send("ready", jsonObj {
+                          ackOf: String, ready: Boolean) {
+        val coordinator = link ?: return
+        coordinator.send("ready", jsonObj {
             put("device_id", settings.deviceId)
             put("playlist_id", pid)
             put("group_id", groupId)
             put("prepare_id", prepareId)
             put("ready", ready)
         })
-    }
-
-    /** §21 预缓存栅栏:轮询缓存态,ready 后 prime 并回 ready:true;超时回 ready:false,
-     *  交由控制端/broker 按"已就绪者"降级起播(不无限等)。 */
-    private suspend fun awaitCacheThenReady(
-        generation: Long, pid: String?, groupId: String?, prepareId: String?,
-        item: MediaItem, seekMs: Long, pl: Playlist, timeoutMs: Long
-    ) {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            if (!prepareGeneration.isCurrent(generation)) return
-            if (downloader.isReady(item.itemId)) {
-                val readyFile = downloader.readyPath(item.itemId)
-                val path = readyFile?.absolutePath
-                if (path != null && prepareGeneration.runIfCurrent(generation) {
-                    readyFile.let { downloader.touch(it) }
-                    if (item.type != "image") {
-                        controllerRef?.loadPaused(path, seekMs, singleLoop(pl))
-                    }
-                    playState = "buffering"
-                    sendReady(pid, groupId, prepareId, true)
-                }) return
-            }
-            delay(500)
-        }
-        prepareGeneration.runIfCurrent(generation) {
-            sendReady(pid, groupId, prepareId, false)
-        }
+        coordinator.send("ack", jsonObj {
+            put("ack_of", ackOf)
+            put("ok", ready)
+            put("err", if (ready) "" else "not_ready")
+        })
     }
 
     // --- §9.2 play_at (sync-critical path) ---------------------------
-    private fun hPlayAt(payload: Json.Obj) {
+    private fun hPlayAt(payload: Json.Obj): Unit = synchronized(cacheGenerationLock) {
         if (runtimeModeState.current != PlaybackMode.VISUAL) return
         val pid = payload["playlist_id"].asString()
         val pushId = payload["push_id"].asString()
@@ -1610,11 +1638,12 @@ class PlayerService : Service() {
         val pl = resolvePlaylist(pid) ?: return
         if (pushId.isNullOrEmpty() || pl.pushId != pushId) return
         if (startIndex !in pl.items.indices) return
-        synchronized(cacheGenerationLock) {
-            playlist = pl
-            index = startIndex
-            updateCacheProtection(pl)
-        }
+        prepareGeneration.cancel()
+        prepareWaiter.getAndSet(null)?.cancel()
+        val prime = primedVideo.getAndSet(null)
+        playlist = pl
+        index = startIndex
+        updateCacheProtection(pl)
         val item = pl.items[startIndex]
         val readyFile = downloader.readyPath(item.itemId)
         readyFile?.let { downloader.touch(it) } // §6 LRU: mark just-used
@@ -1624,14 +1653,14 @@ class PlayerService : Service() {
         cancelDwell() // §6.3: new session voids any dwell
         persistLastTask(pid!!, startIndex, seekMs)
         val job = scope.launch {
-            scheduledStart(source, seekMs, playAt, pl, item, syncSessionId)
+            scheduledStart(source, seekMs, playAt, pl, item, syncSessionId, prime)
         }
         scheduledStart.set(job)
     }
 
     private suspend fun scheduledStart(uri: String, seekMs: Long, playAt: Long,
                                        pl: Playlist, item: MediaItem,
-                                       syncSessionId: String) {
+                                       syncSessionId: String, prime: PrimedVideo? = null) {
         val ctl = controllerRef ?: return
         if (item.type == "image") {
             // §6.1/§6.3: nothing to prime — wait for the sync instant, then show
@@ -1661,12 +1690,16 @@ class PlayerService : Service() {
             }
             return
         }
-        // video: prime paused at seek (idempotent if prepare already did it),
-        // arm end-of-video auto-advance, then unpause at the sync instant.
+        // Reopening a primed source would tear down the single OEM decoder just
+        // before play_at. Only consume the exact paused load, once.
         ctl.onVideoEnded = { onCurrentEnded() }
         val loop = singleLoop(pl)
         ctl.armLoopOverlay(if (loop) item.itemId else null)
-        ctl.loadPaused(uri, seekMs, loop)
+        if (prime == null || prime.owner !== ctl || !ctl.ownsLoad(prime.load) ||
+            prime.playlistId != pl.playlistId || prime.pushId != pl.pushId || prime.itemId != item.itemId ||
+            prime.path != uri || prime.seekMs != seekMs || prime.loop != loop) {
+            ctl.loadPaused(uri, seekMs, loop)
+        }
         // §6.4: primary thumbnail trigger — one-shot per item, fired on load so a
         // normally-playing video still yields a controller preview (the v1.14.7
         // regression left it blank). Non-blocking: never delays the synced start.
@@ -1805,7 +1838,7 @@ class PlayerService : Service() {
         if (!targetsMe(payload)) return
         scheduledStart.getAndSet(null)?.cancel()
         cancelLoopBoundarySync("pause")
-        synchronized(dwellLock) {
+        synchronized(cacheGenerationLock) {
             if (currentItem()?.type == "image" && playState != "paused") {
                 pausedDwellMs = dwellDeadlineMs?.let { (it - dwellNowMs()).coerceAtLeast(0L) }
                 pausedDwellItem = currentItem()?.itemId
@@ -1836,7 +1869,7 @@ class PlayerService : Service() {
         }
     }
 
-    private fun resumePlayback(): Unit = synchronized(dwellLock) {
+    private fun resumePlayback(): Unit = synchronized(cacheGenerationLock) {
         controllerRef?.play()
         playState = "playing"
         val remaining = pausedDwellMs
@@ -1856,15 +1889,9 @@ class PlayerService : Service() {
         MainActivity.instance?.hideIdle()
     }
 
-    private fun hStop(payload: Json.Obj) {
+    private fun hStop(payload: Json.Obj): Unit = synchronized(cacheGenerationLock) {
         if (!targetsMe(payload)) return
-        scheduledStart.getAndSet(null)?.cancel()
-        prepareGeneration.cancel()
-        prepareWaiter.getAndSet(null)?.cancel()
-        cancelDwell()
-        cancelLoopBoundarySync("stop")
-        controllerRef?.stop()
-        playState = "idle"
+        cancelMediaOwners("stop")
         persistLastTaskNull()
         MainActivity.instance?.showIdle()
     }
@@ -1875,10 +1902,13 @@ class PlayerService : Service() {
         // so a transport command must reach whichever queue is actually playing.
         // Before v1.19.7 this fell through to the VISUAL-only path and was
         // silently dropped in music mode.
-        if (runtimeModeState.current == PlaybackMode.MUSIC) {
-            val generation = modeGeneration.get()
-            scope.launch { playNextMusic(generation, delta) }
-            return
+        synchronized(cacheGenerationLock) {
+            if (runtimeModeState.current == PlaybackMode.MUSIC) {
+                musicStopped = false
+                val generation = modeGeneration.get()
+                scope.launch { playNextMusic(generation, delta) }
+                return
+            }
         }
         advance(delta, explicit = true)  // §6.3 explicit prev/next navigates even in ONE
     }
@@ -2098,10 +2128,11 @@ class PlayerService : Service() {
      * an image is shown + its dwell armed; a video is loaded and auto-advances
      * on end. Any pending dwell is cancelled first so timers never stack.
      */
-    private fun advance(delta: Int, explicit: Boolean = false) {
+    private fun advance(delta: Int, explicit: Boolean = false): Unit = synchronized(cacheGenerationLock) {
         if (runtimeModeState.current != PlaybackMode.VISUAL || (!explicit && playState != "playing")) return
         val pl = playlist ?: return
         if (pl.items.isEmpty()) return
+        cancelPrepare()
         cancelLoopBoundarySync("advance")
         activeCarousel = null  // explicit/local step leaves the shared epoch
         val oldItemId = pl.items.getOrNull(index)?.itemId
@@ -2118,7 +2149,7 @@ class PlayerService : Service() {
             if (wrap) newIndex = ((newIndex % pl.items.size) + pl.items.size) % pl.items.size
             else return  // NONE clamps at the boundary
         }
-        synchronized(cacheGenerationLock) { index = newIndex }
+        index = newIndex
         val item = pl.items[newIndex]
         val readyFile = downloader.readyPath(item.itemId)
         readyFile?.let { downloader.touch(it) } // §6 LRU: mark just-used
@@ -2152,7 +2183,7 @@ class PlayerService : Service() {
         scheduleDwell(item, dwell, null)
     }
 
-    private fun cancelDwell(): Unit = synchronized(dwellLock) {
+    private fun cancelDwell(): Unit = synchronized(cacheGenerationLock) {
         dwellGeneration++
         dwellTimer.getAndSet(null)?.cancel()
         dwellDeadlineMs = null
@@ -2161,24 +2192,20 @@ class PlayerService : Service() {
         pausedCarousel = null
     }
 
-    private fun scheduleDwell(item: MediaItem, delayMs: Long, targetMaster: Long?): Unit = synchronized(dwellLock) {
+    private fun scheduleDwell(item: MediaItem, delayMs: Long, targetMaster: Long?): Unit = synchronized(cacheGenerationLock) {
         val owner = ++dwellGeneration
         val mode = modeGeneration.get()
         dwellDeadlineMs = dwellNowMs() + delayMs
         val job = scope.launch {
             delay(delayMs)
-            val carousel = synchronized(dwellLock) {
+            synchronized(cacheGenerationLock) {
                 if (!isActive || dwellGeneration != owner || modeGeneration.get() != mode ||
                     playState != "playing" || runtimeModeState.current != PlaybackMode.VISUAL ||
                     currentItem()?.itemId != item.itemId) return@launch
                 dwellDeadlineMs = null
                 if (targetMaster == null) { advance(+1); return@launch }
-                activeCarousel ?: return@launch
-            }
-            val pl = playlist ?: return@launch
-            // A pause can invalidate this owner between the timer wakeup and
-            // coroutine dispatch; advanceSyncedCarousel repeats the state guard.
-            if (playState == "playing" && dwellGeneration == owner) {
+                val carousel = activeCarousel ?: return@launch
+                val pl = playlist ?: return@launch
                 advanceSyncedCarousel(carousel, pl, forcedNextPlayAt = targetMaster)
             }
         }
@@ -2222,50 +2249,50 @@ class PlayerService : Service() {
         epoch: ActiveCarouselSync,
         pl: Playlist,
         forcedNextPlayAt: Long? = null,
-    ): Unit = synchronized(dwellLock) {
-        if (activeCarousel != epoch || playState != "playing") return
-        if (pl.playlistId != epoch.playlistId) return
-        if (pl.pushId != null && epoch.pushId.isNotEmpty() && pl.pushId != epoch.pushId) return
-        val nextIdx = CarouselSyncPolicy.nextIndex(
-            currentIndex = epoch.itemIndex,
-            itemCount = pl.items.size,
-            loopModeAll = pl.loopMode == LoopMode.ALL,
-            explicit = false,
-        ) ?: run {
-            activeCarousel = null
-            return
-        }
+    ) {
+        // Video snapshots may wait for the main thread. Read before taking the
+        // playlist monitor, then revalidate the epoch before committing the step.
         val cur = pl.items.getOrNull(epoch.itemIndex)
         val duration = when {
             cur == null -> 0L
             cur.type == "image" -> cur.durationMs?.takeIf { it > 0 } ?: DEFAULT_IMAGE_DWELL_MS
-            else -> {
-                val snap = controllerRef?.snapshot()
-                snap?.durationMs?.takeIf { it > 0 }
-                    ?: cur.durationMs?.takeIf { it > 0 }
-                    ?: 0L
+            else -> controllerRef?.snapshot()?.durationMs?.takeIf { it > 0 }
+                ?: cur.durationMs?.takeIf { it > 0 } ?: 0L
+        }
+        synchronized(cacheGenerationLock) {
+            if (activeCarousel != epoch || playState != "playing") return
+            if (pl.playlistId != epoch.playlistId) return
+            if (pl.pushId != null && epoch.pushId.isNotEmpty() && pl.pushId != epoch.pushId) return
+            val nextIdx = CarouselSyncPolicy.nextIndex(
+                currentIndex = epoch.itemIndex,
+                itemCount = pl.items.size,
+                loopModeAll = pl.loopMode == LoopMode.ALL,
+                explicit = false,
+            ) ?: run {
+                activeCarousel = null
+                return
             }
+            val nextPlayAt = forcedNextPlayAt ?: CarouselSyncPolicy.nextPlayAtMasterMs(
+                currentPlayAtMasterMs = epoch.playAtMasterMs,
+                currentDurationMs = duration,
+                masterNowMs = clock.masterNow(),
+            )
+            val item = pl.items[nextIdx]
+            val readyFile = downloader.readyPath(item.itemId)
+            readyFile?.let { downloader.touch(it) }
+            val source = readyFile?.absolutePath ?: item.url
+            index = nextIdx
+            persistLastTask(pl.playlistId, nextIdx, 0)
+            logEvent(
+                "carousel_advance from=${epoch.itemId} to=${item.itemId} " +
+                    "idx=$nextIdx play_at=$nextPlayAt duration_ms=$duration",
+            )
+            scheduledStart.getAndSet(null)?.cancel()
+            val job = scope.launch {
+                scheduledStart(source, 0L, nextPlayAt, pl, item, epoch.sessionId)
+            }
+            scheduledStart.set(job)
         }
-        val nextPlayAt = forcedNextPlayAt ?: CarouselSyncPolicy.nextPlayAtMasterMs(
-            currentPlayAtMasterMs = epoch.playAtMasterMs,
-            currentDurationMs = duration,
-            masterNowMs = clock.masterNow(),
-        )
-        val item = pl.items[nextIdx]
-        val readyFile = downloader.readyPath(item.itemId)
-        readyFile?.let { downloader.touch(it) }
-        val source = readyFile?.absolutePath ?: item.url
-        synchronized(cacheGenerationLock) { index = nextIdx }
-        persistLastTask(pl.playlistId, nextIdx, 0)
-        logEvent(
-            "carousel_advance from=${epoch.itemId} to=${item.itemId} " +
-                "idx=$nextIdx play_at=$nextPlayAt duration_ms=$duration",
-        )
-        scheduledStart.getAndSet(null)?.cancel()
-        val job = scope.launch {
-            scheduledStart(source, 0L, nextPlayAt, pl, item, epoch.sessionId)
-        }
-        scheduledStart.set(job)
     }
 
     /** §6.3 loop semantics: only a *single-item* looping playlist maps to OEM
@@ -2524,6 +2551,7 @@ class PlayerService : Service() {
      */
     private val transportMutex = Mutex()
     @Volatile private var transportGeneration = 0L
+    private val startTransport: suspend (Long) -> Unit = ::selectAndStartTransport
 
     private suspend fun rebuildTransport() = transportMutex.withLock {
         val generation = ++transportGeneration
@@ -2534,7 +2562,7 @@ class PlayerService : Service() {
         controllerPresent = false
         ConnState.set(ConnState.Phase.CONNECTING_BROKER,
             if (settings.hasBroker) "${settings.brokerHost}:${settings.brokerPort}" else "auto")
-        selectAndStartTransport(generation)
+        startTransport(generation)
     }
 
     // --- §22 update_app (remote self-update, root install) -----------
@@ -2729,6 +2757,7 @@ class PlayerService : Service() {
             // flipped it the instant ExoPlayer failed (fast path); (b) a snapshot
             // error while we still think we're playing — the pre-B1 fallback for
             // any error that slipped past the callback. Either one recovers.
+            val generation = modeGeneration.get()
             val err = controllerRef?.snapshot()?.error
             val allMusicFailed = runtimeModeState.current == PlaybackMode.MUSIC &&
                 musicPlaylist?.items?.isNotEmpty() == true &&
@@ -2737,7 +2766,7 @@ class PlayerService : Service() {
                 (playState == "error" || (err != null && playState == "playing"))) {
                 logEvent("watchdog_recover playState=$playState snapErr=${err ?: "none"}")
                 pushError("player:${err ?: "state-error"}")
-                resumeLast()
+                resumeLast(generation)
             }
         }
     }
@@ -2809,7 +2838,10 @@ class PlayerService : Service() {
 
     /** §10/§11: after crash/reboot, return to the last task so the screen is
      *  never the desktop. Falls back to the idle (black) screen. */
-    private suspend fun resumeLast() {
+    private suspend fun resumeLast() = resumeLast(modeGeneration.get())
+
+    private suspend fun resumeLast(generation: Long) {
+        if (generation != modeGeneration.get() || musicStopped) return
         val ctl = controllerRef
         if (ctl == null) {
             // BootReceiver starts PlayerService and MainActivity almost together.
@@ -2828,7 +2860,7 @@ class PlayerService : Service() {
             }
             PlaybackMode.MUSIC -> {
                 MainActivity.instance?.showIdle()
-                playNextMusic(modeGeneration.get())
+                playNextMusic(generation)
                 return
             }
             PlaybackMode.VISUAL -> Unit
@@ -2844,6 +2876,7 @@ class PlayerService : Service() {
             return
         }
         synchronized(cacheGenerationLock) {
+            if (generation != modeGeneration.get() || runtimeModeState.current != PlaybackMode.VISUAL) return
             playlist = pl
             index = task.index
             updateCacheProtection(pl)
@@ -2872,9 +2905,15 @@ class PlayerService : Service() {
     /** Called by MainActivity after PlayerController + surfaces are ready. */
     fun onPlayerUiReady() {
         wireController()
+        launchRestore()
+    }
+
+    private fun launchRestore(explicit: Boolean = false): Unit = synchronized(cacheGenerationLock) {
+        if (explicit) musicStopped = false
+        if (musicStopped) return
+        val generation = modeGeneration.get()
         restoreTask.getAndSet(null)?.cancel()
-        val job = scope.launch { resumeLast() }
-        restoreTask.set(job)
+        restoreTask.set(scope.launch { resumeLast(generation) })
     }
 
     /**
@@ -2894,14 +2933,15 @@ class PlayerService : Service() {
         if (wiredController === ctl) return
         wiredController = ctl
         ctl.logSink = { msg -> logEvent("video_backend=${ctl.backend.id} $msg") }
-        ctl.onPlayerError = { code ->
+        ctl.onPlayerError = error@{ code ->
+            val generation = modeGeneration.get()
+            if (serviceDestroyed || controllerRef !== ctl || musicStopped) return@error
             val failedMusicId = musicQueue.current
             logEvent("player_error code=$code prevState=$playState item=${currentItem()?.itemId ?: "none"}")
             pushError("player:$code")
             playState = "error"
             if (runtimeModeState.current == PlaybackMode.MUSIC && failedMusicId != null) {
                 musicFailures = musicFailures + failedMusicId
-                val generation = modeGeneration.get()
                 scope.launch {
                     delay(250)
                     playNextMusic(generation)
@@ -2913,6 +2953,7 @@ class PlayerService : Service() {
 
     companion object {
         const val ACTION_START = "com.jieoz.lanmediawall.player.START"
+        const val ACTION_RECONNECT = "com.jieoz.lanmediawall.player.RECONNECT"
         private const val CHANNEL_ID = "lmw_player"
         private const val NOTIF_ID = 1001
 
@@ -2928,7 +2969,7 @@ class PlayerService : Service() {
         /** §6 孤儿回收:保留最近 N 条 playlist 的媒体(+ last_task),其余视为孤儿。 */
         private const val KEEP_RECENT_PLAYLISTS = 3
         private val ACKABLE = setOf(
-            "prepare", "pause", "resume", "stop", "next", "prev", "restart", "reboot",
+            "pause", "resume", "stop", "next", "prev", "restart", "reboot",
             "set_volume", "set_mute", "set_audio_master", "assign_group",
             "configure_device", "transport_configure", "rotate_device_key",
             "cache_prefetch", "playlist", "update_app",

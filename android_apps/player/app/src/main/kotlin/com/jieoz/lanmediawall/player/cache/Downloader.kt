@@ -112,7 +112,7 @@ class Downloader(
 ) {
     private val entries = ConcurrentHashMap<String, CacheEntry>()
     private val inFlight = ConcurrentHashMap<String, Long>()
-    private val activeCalls = ConcurrentHashMap<String, Call>()
+    private val activeCalls = ConcurrentHashMap<Long, Call>()
     private val generation = AtomicLong(0L)
 
     private fun log(msg: String) { logSink?.invoke(msg) }
@@ -172,7 +172,7 @@ class Downloader(
         maxQueued = MAX_QUEUED_DOWNLOADS,
     )
 
-    /** §6.2 池子塞不下时的待办清单(纯数据,不持有闭包)——见 [submitOrBacklog]。 */
+    /** §6.2 池子塞不下时的待办清单(纯数据,不持有闭包)——见 [enqueue]。 */
     private class BacklogItem(
         val item: MediaItem,
         val token: Long,
@@ -289,9 +289,11 @@ class Downloader(
      */
     fun pruneEntries(itemIds: List<String>) {
         var changed = false
-        for (id in itemIds) {
-            if (entries.remove(id) != null) changed = true
-            inFlight.remove(id)
+        synchronized(this) {
+            for (id in itemIds) {
+                if (entries.remove(id) != null) changed = true
+                inFlight.remove(id)
+            }
         }
         if (changed) notifyChange()
     }
@@ -561,10 +563,7 @@ class Downloader(
                 entries[itemId] = CacheEntry(itemId).apply { state = "error"; error = "stopped" }
                 return
             }
-            val existing = entries[itemId]
-            if (existing != null && existing.state in setOf("downloading", "verifying", "retrying")) true
-            else if (inFlight.containsKey(itemId)) { pool.submit(itemId, priority) { }; true }
-            else false
+            alreadyScheduled(itemId, priority)
         }
         if (alreadyBusy) return
 
@@ -595,8 +594,7 @@ class Downloader(
             }
             return
         } finally { admissionLock.unlock() }
-        var token = 0L
-        synchronized(this) {
+        val admitted = synchronized(this) {
             if (stopped) {
                 entries[itemId] = CacheEntry(itemId).apply { state = "error"; error = "stopped" }
                 return
@@ -604,13 +602,27 @@ class Downloader(
             // 锁外校验期间可能已有别的路径接手了这一项,重新确认后再登记。
             val existing = entries[itemId]
             if (existing !== observed && existing?.state == "ready") return
-            if (existing != null && existing.state in setOf("downloading", "verifying", "retrying")) return
-            if (inFlight.containsKey(itemId)) { pool.submit(itemId, priority) { }; return }
-            token = generation.incrementAndGet()
+            if (alreadyScheduled(itemId, priority)) return
+            val token = generation.incrementAndGet()
             entries[itemId] = CacheEntry(itemId).apply { path = target }
             inFlight[itemId] = token
+            // Publish the token and its real worker (or deferred data) together.
+            val work = BacklogItem(item, token, priority)
+            when {
+                enqueue(work) -> return
+                backlog.size >= MAX_BACKLOG_ITEMS -> {
+                    inFlight.remove(itemId)
+                    entries[itemId] = CacheEntry(itemId).apply { state = "error"; error = "queue-full" }
+                    false
+                }
+                else -> {
+                    if (priority == DownloadPriority.FOREGROUND) backlog.addFirst(work) else backlog.addLast(work)
+                    true
+                }
+            }
         }
-        submitOrBacklog(item, itemId, token, priority)
+        notifyChange()
+        if (admitted) pumpBacklog()
     }
 
     /** 把锁外校验过的文件登记成 ready;期间被别的路径接手则不覆盖。 */
@@ -648,57 +660,38 @@ class Downloader(
      * backlog 仍有上限 [MAX_BACKLOG_ITEMS],超出才报 queue-full —— 那是真正的"多到不该
      * 收"，而不是 64 首这种日常规模。
      */
-    private fun submitOrBacklog(
-        item: MediaItem,
-        itemId: String,
-        token: Long,
-        priority: DownloadPriority,
-    ) {
-        val result = pool.submit(
-            itemId,
-            priority,
-            onCancelled = { cancelToken(itemId, token, "stopped") },
-        ) { runWorkerThenPump(item, token) }
-        if (result != SubmitResult.REJECTED) return
-        if (stopped) { cancelToken(itemId, token, "stopped"); return }
-        val accepted = synchronized(this) {
-            if (backlog.size >= MAX_BACKLOG_ITEMS) false
-            else { backlog.addLast(BacklogItem(item, token, priority)); true }
-        }
-        if (accepted) {
-            // 仍是待办,不是错误:状态保持 pending,状态字符串里就不会出现 error。
-            setIfCurrent(itemId, token, state = "pending")
-            // 与 worker 结束的补喂存在竞态(可能刚好都空了),这里主动踢一次。
-            pumpBacklog()
-        } else {
-            cancelToken(itemId, token, "queue-full")
-        }
+    // Caller holds the downloader monitor. The pool can still be retiring a
+    // previous worker with the same item ID, so its identity includes the token.
+    private fun enqueue(work: BacklogItem): Boolean {
+        val id = work.item.itemId
+        val token = work.token
+        return pool.submit(
+            token.toString(), work.priority,
+            onCancelled = { cancelToken(id, token, "stopped") },
+        ) {
+            try { worker(work.item, token) } finally { pumpBacklog() }
+        } != SubmitResult.REJECTED
     }
 
-    /** 跑完一个就补喂一个,让 backlog 持续流动而不是停在那里。 */
-    private fun runWorkerThenPump(item: MediaItem, token: Long) {
-        try { worker(item, token) } finally { pumpBacklog() }
-    }
-
-    /** 把 backlog 里的待办尽量塞进池子;塞不进就原样留着,下次再来。 */
-    private fun pumpBacklog() {
-        while (true) {
-            if (stopped) return
-            val next = synchronized(this) {
-                if (backlog.isEmpty()) null else backlog.removeFirst()
-            } ?: return
-            // 期间被取消/换代(新 playlist 覆盖)的条目直接丢弃,不要复活旧下载。
-            if (inFlight[next.item.itemId] != next.token) continue
-            val result = pool.submit(
-                next.item.itemId,
-                next.priority,
-                onCancelled = { cancelToken(next.item.itemId, next.token, "stopped") },
-            ) { runWorkerThenPump(next.item, next.token) }
-            if (result == SubmitResult.REJECTED) {
-                // 池子又满了:放回队首,保持原有顺序,等下一个 worker 空出来。
-                synchronized(this) { backlog.addFirst(next) }
-                return
+    private fun alreadyScheduled(id: String, priority: DownloadPriority): Boolean {
+        val token = inFlight[id] ?: return false
+        if (priority == DownloadPriority.FOREGROUND && !pool.promote(token.toString())) {
+            // Active work needs no promotion. A deferred item keeps its original source.
+            val deferred = backlog.firstOrNull { it.token == token }
+            if (deferred != null) {
+                backlog.remove(deferred)
+                backlog.addFirst(BacklogItem(deferred.item, token, priority))
+                pumpBacklog()
             }
+        }
+        return true
+    }
+
+    @Synchronized private fun pumpBacklog() {
+        while (!stopped && backlog.isNotEmpty()) {
+            val next = backlog.first
+            if (inFlight[next.item.itemId] == next.token && !enqueue(next)) return
+            backlog.removeFirst()
         }
     }
 
@@ -748,12 +741,12 @@ class Downloader(
                     // Creation and publication are owned by the same lifecycle lock as stop.
                     // stop therefore either runs first (no Call is created), or observes and
                     // cancels this exact Call before it can escape into execute().
-                    activeCalls[itemId] = created
+                    activeCalls[token] = created
                     created
                 }
                 val retryDelay = try {
                     call.execute().use { resp ->
-                        activeCalls.remove(itemId, call)
+                        activeCalls.remove(token, call)
                         val code = resp.code()
                         if (code == 429 || code == 503) {
                             if (attempt >= maxRetryAttempts) {
@@ -831,7 +824,7 @@ class Downloader(
                     //
                     // 预算耗尽才落 error,并保留真实异常名(诊断不能退化成通用码)。`.part`
                     // 一律保留,下一轮按 part.length() 带 `Range` 续传,不从头下。
-                    activeCalls.remove(itemId, call)
+                    activeCalls.remove(token, call)
                     if (stopped) return
                     if (attempt >= maxRetryAttempts) {
                         failIfCurrent(itemId, token, e.javaClass.simpleName)
@@ -866,13 +859,14 @@ class Downloader(
                 }
                 val e = entries.getOrPut(itemId) { CacheEntry(itemId) }
                 e.state = "ready"; e.progress = 100; e.path = target
+                inFlight.remove(itemId)
             }
             // §6.5 刚校验过的内容按落地后的文件身份记进备忘录:后续任何列表变更都不必
             // 为这个文件再读一遍磁盘。必须在 rename 之后取身份(mtime/路径已定)。
             if (!expectedSha.isNullOrEmpty()) rememberVerified(target, expectedSha)
             notifyChange()
         } catch (e: Exception) {
-            activeCalls.remove(itemId)
+            activeCalls.remove(token)
             if (!stopped) failIfCurrent(itemId, token, e.javaClass.simpleName)
         } finally {
             if (stopped) cancelToken(itemId, token, "stopped")
@@ -938,6 +932,9 @@ class Downloader(
             progress?.let { e.progress = it }
             error?.let { e.error = it }
             path?.let { e.path = it }
+            // A change listener can immediately request a new download. Retire
+            // terminal ownership before notifying, even while this task unwinds.
+            if (state == "error" || state == "ready") inFlight.remove(itemId)
         }
         notifyChange()
     }

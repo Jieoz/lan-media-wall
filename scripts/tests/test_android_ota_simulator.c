@@ -43,6 +43,7 @@ static int contains(const char *path, const char *expected) {
 }
 
 static void clear(void) {
+    lmw_clear_proof();
     unlink(target); unlink(backup); unlink(temporary); unlink(incoming);
 }
 
