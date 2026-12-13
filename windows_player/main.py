@@ -156,7 +156,7 @@ class Player:
         self._pending_prepare: Optional[Dict[str, Any]] = None
         self._preparation: Optional[_Preparation] = None
         self._visual_generation = 0
-        self._visual_stopped = False
+        self._play_at_blocked = False
         self.index = 0
         current_mode = PlaybackMode.parse(self.state.runtime_mode) or PlaybackMode.VISUAL
         previous_mode = (PlaybackMode.parse(self.state.previous_active_mode)
@@ -999,7 +999,11 @@ class Player:
         self.music_play_count += 1
         self.music_started_monotonic = time.monotonic()
         await self._mpv("loadfile", str(path), "replace")
+        if generation != self.mode_generation:
+            return
         await self._mpv("set_loop_file", False)
+        if generation != self.mode_generation:
+            return
         await self._mpv("set_pause", False)
         if generation == self.mode_generation and \
                 self.runtime_mode.current is PlaybackMode.MUSIC:
@@ -1034,7 +1038,7 @@ class Player:
                     str(payload.get("playlist_id") or ""), lock_held=True)
                 return
             self._cancel_session_tasks()
-            self._visual_stopped = False
+            self._play_at_blocked = False
             self.playlist = dict(payload)
             self.index = 0
             self.state.store_playlist(self.playlist)
@@ -1075,7 +1079,13 @@ class Player:
             return
         pid = payload.get("playlist_id")
         push_id = payload.get("push_id")
-        prepare_id = payload.get("prepare_id")
+        # §9.2 P2P may supply only prepare_id on prepare, then send that
+        # exact value as sync_session_id on play_at. Never learn it at start.
+        session = payload.get("sync_session_id", payload.get("prepare_id"))
+        prepare_id = payload.get("prepare_id", session)
+        if ("sync_session_id" in payload or "prepare_id" in payload) and (
+                not isinstance(session, str) or not session.strip()):
+            return
         group_id = payload.get("group_id")
         start_index = int(payload.get("start_index", 0))
         seek_ms = int(payload.get("seek_ms", 0))
@@ -1089,10 +1099,11 @@ class Player:
         if not pl or pl.get("push_id") != push_id:
             # playlist/prepare race: park until matching playlist adopts push_id
             self._pending_prepare = dict(payload)
-            if prepare_id is not None:
-                self._pending_prepare["prepare_id"] = prepare_id
             logging.info(f"prepare_parked pid={pid} push={push_id}")
             return
+        if session is None and (pl.get("sync") or self._play_at_blocked
+                                or self._preparation is not None):
+            return  # An anonymous prepare cannot supersede or revive a session.
         owner = self.ws
         if owner is None:
             return
@@ -1103,9 +1114,9 @@ class Player:
             await owner.send("ready", reply)
             return
         self._pending_prepare = None
-        self._visual_stopped = False
         self._cancel_session_tasks()
-        prep = _Preparation(owner, payload.get("sync_session_id"), start_index, seek_ms)
+        self._play_at_blocked = False
+        prep = _Preparation(owner, session, start_index, seek_ms)
         self._preparation = prep
         with self._cache_generation_lock:
             self.playlist = pl
@@ -1169,7 +1180,7 @@ class Player:
         seek_ms = int(payload.get("seek_ms", 0))
         play_at = int(payload.get("play_at", 0))
         pl = self._active_playlist(pid)
-        if self._visual_stopped or not pl or not push_id or pl.get("push_id") != push_id:
+        if self._play_at_blocked or not pl or not push_id or pl.get("push_id") != push_id:
             return
         items = pl.get("items", [])
         if not (0 <= start_index < len(items)):
@@ -1177,15 +1188,19 @@ class Player:
         item = items[start_index]
         path = self.downloader.ready_path(item["item_id"])
         session = payload.get("sync_session_id")
+        if ("sync_session_id" in payload or "prepare_id" in payload) and (
+                not session or payload.get("prepare_id", session) != session):
+            return
         prep = self._preparation
         if prep is not None:
             if (prep.owner is not self.ws or prep.consumed or prep.path is None
                     or prep.controller is not self.mpv or prep.path != str(path)
                     or prep.index != start_index or prep.seek_ms != seek_ms
-                    or (prep.session_id and prep.session_id != session)):
+                    or prep.session_id != session):
                 return
             prep.consumed = True
-            prep.session_id = session
+        elif pl.get("sync") or session is not None:
+            return  # §9.3 only an independent direct start may skip prepare.
         elif path is None:
             # last-ditch: play from URL if not cached (degrade, don't go black)
             path = item.get("url")
@@ -1369,8 +1384,7 @@ class Player:
     async def _h_pause(self, payload, env) -> None:
         if not self._targets_me(payload):
             return
-        if self._resume_task and not self._resume_task.done():
-            self._resume_task.cancel()
+        self._cancel_pending_start()
         if self._dwell_deadline is not None:
             remaining = max(0.0, self._dwell_deadline - self._loop_time())
             self._cancel_dwell()
@@ -1385,8 +1399,7 @@ class Player:
     async def _h_resume(self, payload, env) -> None:
         if not self._targets_me(payload):
             return
-        if self._resume_task and not self._resume_task.done():
-            self._resume_task.cancel()
+        self._cancel_pending_start()
         play_at = payload.get("play_at")
         if play_at:
             self._resume_task = asyncio.create_task(
@@ -1402,14 +1415,20 @@ class Player:
         if self._paused_dwell is not None:
             self._start_dwell(self._paused_dwell)
 
-    def _cancel_session_tasks(self) -> None:
+    def _cancel_pending_start(self) -> None:
         self._visual_generation += 1
+        # A cancelled start must not be replayed via the direct-start path.
+        if self._preparation is not None or (self._play_task and not self._play_task.done()):
+            self._play_at_blocked = True
         self._preparation = None
         current = asyncio.current_task()
         for task in (self._play_task, self._barrier_task, self._resume_task,
                      self._restore_task):
             if task is not None and task is not current and not task.done():
                 task.cancel()
+
+    def _cancel_session_tasks(self) -> None:
+        self._cancel_pending_start()
         self._cancel_dwell()
         # §8.5 the resync epoch belongs to the timeline we are tearing down;
         # leaving it armed would seek the NEXT item to the old item's phase.
@@ -1422,11 +1441,17 @@ class Player:
             for key in ("playlist_id", "push_id"):
                 if key in payload and payload[key] != (self.playlist or {}).get(key):
                     return
-            if (payload.get("sync_session_id") and self._preparation and
+            if payload.get("sync_session_id") and (
+                    self._preparation is None or
                     self._preparation.session_id != payload["sync_session_id"]):
                 return
-            self._visual_stopped = True
+            self._play_at_blocked = True
             self._pending_prepare = None
+        elif self.runtime_mode.current is PlaybackMode.MUSIC:
+            # Retire in-flight snapshots before yielding to mpv. Keep queue
+            # position and history for the next explicit navigation command.
+            self.mode_generation += 1
+            self.play_state = "idle"
         self._cancel_session_tasks()
         await self._mpv("stop")
         self._apply_idle_screen()
@@ -1461,7 +1486,6 @@ class Player:
         items = self.playlist.get("items", [])
         if not items:
             return
-        self._cancel_dwell()  # §6.3: never let dwell timers stack
         mode = resolve_loop_mode(self.playlist)
         # ONE, on automatic completion, re-shows the current item seamlessly.
         if mode is LoopMode.ONE and not explicit:
@@ -1475,7 +1499,7 @@ class Player:
                 else:
                     return  # NONE clamps at the boundary
         item = items[new_index]
-        self._visual_generation += 1
+        self._cancel_session_tasks()
         generation = self._visual_generation
         path = self.downloader.ready_path(item["item_id"])
         if not path and item["item_id"] not in self.downloader.cache_status():
@@ -1485,7 +1509,6 @@ class Player:
         path = path or item.get("url")
         if not path or generation != self._visual_generation:
             return
-        self._cancel_loop_boundary_sync("advance")
         with self._cache_generation_lock:
             self.index = new_index
         # §6.1: an image is shown + its dwell armed; a video is loaded and the
@@ -1574,10 +1597,13 @@ class Player:
             if item is None or item.get("type") == "image":
                 seen_eof = False
                 continue
-            generation = self._visual_generation
-            visual = self.runtime_mode.current is PlaybackMode.VISUAL
+            mode = self.runtime_mode.current
+            generation = self.mode_generation
+            visual_generation = self._visual_generation
             snap = await self._mpv("snapshot") or {}
-            if visual and (generation != self._visual_generation or self.play_state != "playing"):
+            if (self.play_state != "playing" or self.runtime_mode.current is not mode
+                    or generation != self.mode_generation
+                    or (mode is PlaybackMode.VISUAL and visual_generation != self._visual_generation)):
                 seen_eof = False
                 continue
             if self.runtime_mode.current is PlaybackMode.MUSIC and \
@@ -1983,6 +2009,8 @@ class Player:
         self.discovery.start()
 
     async def _h_resume_last(self, payload, env) -> None:
+        if self.runtime_mode.current is PlaybackMode.VISUAL:
+            self._cancel_session_tasks()
         await self._resume_last()
 
     # --- helpers ------------------------------------------------------
