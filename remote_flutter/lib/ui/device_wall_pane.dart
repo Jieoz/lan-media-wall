@@ -1568,7 +1568,9 @@ class _DeviceStatusView extends StatelessWidget {
       ('设备 ID', device.deviceId),
       ('应用版本', st?.appVersion?.isNotEmpty == true ? st!.appVersion! : '—(未上报)'),
       ('分组', st?.groupId.isNotEmpty == true ? st!.groupId : '—'),
-      ('播放态', st != null ? _stateLabel(st.state) : '—'),
+      ('播放态', st != null ? _stateLabel(st.effectivePlaybackState) : '—'),
+      if (st?.hasPlaybackError == true)
+        ('播放错误', st!.playbackErrorDetail ?? '播放端报告错误（无诊断）'),
       ('播放模式', st != null ? runtimeModeLabel(st.runtimeMode) : '—'),
       if (st?.current != null) ('当前项', st!.current!.name),
       ('音量', st != null ? '${st.volume}${st.muted ? " (静音)" : ""}' : '—'),
@@ -1615,9 +1617,9 @@ class _DeviceStatusView extends StatelessWidget {
               ],
             ),
           ),
-        if (st != null && st.errors.isNotEmpty) ...[
+        if (st != null && st.visibleErrors.isNotEmpty) ...[
           const SizedBox(height: 4),
-          Text('错误:${st.errors.join(" · ")}',
+          Text('错误:${st.visibleErrors.join(" · ")}',
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(

@@ -191,6 +191,56 @@ void main() {
       expect(d.errors, isEmpty);
       expect(d.lastSeen, isNull);
     });
+
+    test('AND10 Android error fields override idle projection and expose cause', () {
+      final d = DeviceStatus.fromMap({
+        'device_id': 'and-10',
+        'state': 'idle',
+        'playback_state': 'error',
+        'playback_error': true,
+        'errors': ['player:decode-failed'],
+      });
+
+      expect(d.state, 'idle'); // v1 state remains unchanged
+      expect(d.effectivePlaybackState, 'error');
+      expect(d.hasPlaybackError, isTrue);
+      expect(d.playbackErrorDetail, 'player:decode-failed');
+      expect(d.visibleErrors, isEmpty); // surfaced in the active playback row
+    });
+
+    test('AND10 legacy status keeps old state and error rendering semantics', () {
+      final d = DeviceStatus.fromMap({
+        'device_id': 'old-player',
+        'state': 'idle',
+        'errors': ['player:legacy-error'],
+      });
+
+      expect(d.effectivePlaybackState, 'idle');
+      expect(d.hasPlaybackError, isFalse);
+      expect(d.playbackErrorDetail, isNull);
+      expect(d.visibleErrors, ['player:legacy-error']);
+    });
+
+    test('AND10 copyWith accepts recovery and clears active playback cause', () {
+      final failed = DeviceStatus.fromMap({
+        'device_id': 'and-10',
+        'state': 'idle',
+        'playback_state': 'error',
+        'playback_error': true,
+        'errors': ['player:decode-failed', 'update:old-failure'],
+      });
+
+      final recovered = failed.copyWith(
+        state: 'playing',
+        playbackState: 'playing',
+        playbackError: false,
+      );
+
+      expect(recovered.effectivePlaybackState, 'playing');
+      expect(recovered.hasPlaybackError, isFalse);
+      expect(recovered.playbackErrorDetail, isNull);
+      expect(recovered.visibleErrors, ['update:old-failure']);
+    });
   });
 
   group('WallSnapshot.fromMap (§5.2)', () {

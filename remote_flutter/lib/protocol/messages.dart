@@ -391,7 +391,11 @@ class DeviceStatus {
   final String? deviceName;
   final bool online;
   final String groupId;
-  final String state; // playing|paused|idle|buffering|downloading
+  final String state; // v1 playing|paused|idle|buffering|downloading projection
+  /// Optional additive playback detail. Android may report `error` here while
+  /// keeping [state] in its unchanged v1 enum (where errors project to idle).
+  final String? playbackState;
+  final bool? playbackError;
   final RuntimeMode runtimeMode;
   final RuntimeMode? previousActiveMode;
   final int modeGeneration;
@@ -454,6 +458,8 @@ class DeviceStatus {
     this.online = false,
     this.groupId = '',
     this.state = 'idle',
+    this.playbackState,
+    this.playbackError,
     this.runtimeMode = RuntimeMode.visual,
     this.previousActiveMode,
     this.modeGeneration = 0,
@@ -506,6 +512,28 @@ class DeviceStatus {
   /// controller must not offer the buttons unless this is advertised.
   bool get supportsMusicTransport => capabilities.contains('music_transport_v1');
 
+  /// Player's actual playback state, falling back to the v1 projection on old peers.
+  String get effectivePlaybackState {
+    if (playbackError == true || playbackState == 'error') return 'error';
+    return playbackState ?? state;
+  }
+
+  bool get hasPlaybackError => effectivePlaybackState == 'error';
+
+  /// Playback error cause from the bounded diagnostics list, if one was reported.
+  String? get playbackErrorDetail {
+    if (!hasPlaybackError) return null;
+    final playerErrors = errors.where((e) => e.startsWith('player:')).toList();
+    return playerErrors.isEmpty ? null : playerErrors.last;
+  }
+
+  /// Playback diagnostics are transient on peers that report the additive fields.
+  /// Older peers keep the historical generic error rendering unchanged.
+  List<String> get visibleErrors {
+    if (playbackState == null && playbackError == null) return errors;
+    return errors.where((e) => !e.startsWith('player:')).toList();
+  }
+
   static DeviceStatus fromMap(Map<String, dynamic> m) {
     final cacheRaw = (m['cache'] as Map?) ?? {};
     return DeviceStatus(
@@ -514,6 +542,8 @@ class DeviceStatus {
       online: _asBool(m['online']),
       groupId: _asStr(m['group_id']),
       state: _asStr(m['state'], 'idle'),
+      playbackState: m['playback_state'] as String?,
+      playbackError: m['playback_error'] is bool ? m['playback_error'] as bool : null,
       runtimeMode: RuntimeModeCodec.parse(m['runtime_mode']) ?? RuntimeMode.visual,
       previousActiveMode: RuntimeModeCodec.parse(m['previous_active_mode']),
       modeGeneration: _asInt(m['mode_generation']),
@@ -575,6 +605,8 @@ class DeviceStatus {
     bool? online,
     String? groupId,
     String? state,
+    String? playbackState,
+    bool? playbackError,
     RuntimeMode? runtimeMode,
     RuntimeMode? previousActiveMode,
     int? volume,
@@ -588,6 +620,8 @@ class DeviceStatus {
         online: online ?? this.online,
         groupId: groupId ?? this.groupId,
         state: state ?? this.state,
+        playbackState: playbackState ?? this.playbackState,
+        playbackError: playbackError ?? this.playbackError,
         runtimeMode: runtimeMode ?? this.runtimeMode,
         previousActiveMode: previousActiveMode ?? this.previousActiveMode,
         modeGeneration: modeGeneration,
