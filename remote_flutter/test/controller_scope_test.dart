@@ -11,6 +11,7 @@ import 'package:remote_flutter/state/wall_state.dart';
 import 'package:remote_flutter/ui/cache_management.dart';
 import 'package:remote_flutter/ui/connection_status.dart';
 import 'package:remote_flutter/ui/orchestration_pane.dart';
+import 'package:remote_flutter/ui/push_workflow.dart';
 import 'package:remote_flutter/ui/settings_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -292,6 +293,361 @@ void main() {
     await t.pump(const Duration(seconds: 3));
     expect(Envelope.fromJson(links['ha']!.sent.last).type, 'stop');
     expect(p2p.handshake.pending, 0);
+  });
+
+  group('R2 P2P', () {
+    List<Envelope> frames(String id, [String? type]) => links['h$id']!.sent
+        .map(Envelope.fromJson)
+        .where((e) => type == null || e.type == type)
+        .toList();
+
+    Envelope barrier({String? deviceId}) {
+      state.prepareWithBarrier(playlistId: 'pl', groupId: 'g', deviceId: deviceId);
+      return frames(deviceId ?? 'a', 'prepare').last;
+    }
+
+    void ready(String id, Envelope prep, [Map<String, dynamic> extra = const {}]) {
+      playerFrame(id, 'ready', {
+        'prepare_id': prep.payload['prepare_id'],
+        'group_id': prep.payload['group_id'],
+        'playlist_id': prep.payload['playlist_id'],
+        'ready': true,
+        ...extra,
+      });
+    }
+
+    List<Object?> plays(String id) => [
+      for (final e in frames(id, 'play_at')) e.payload['sync_session_id'],
+    ];
+
+    testWidgets('C01 prepare envelope and play_at share one generation', (t) async {
+      await usePeers(t);
+      replace();
+      final prep = barrier();
+      ready('a', prep);
+      ready('b', prep);
+      for (final id in ['a', 'b']) {
+        final sent = frames(id, 'prepare').single;
+        expect(sent.to, 'player:$id');
+        expect(sent.payload['sync_session_id'], prep.payload['prepare_id']);
+        expect(sent.payload['prepare_id'], prep.msgId);
+        expect(sent.msgId, prep.msgId);
+        final play = frames(id, 'play_at').single;
+        expect(play.msgId, isNot(prep.msgId));
+        expect(play.payload['sync_session_id'], prep.msgId);
+        expect(play.payload['push_id'], frames(id, 'playlist').single.payload['push_id']);
+      }
+    });
+
+    testWidgets('C02 newer unicast retires only the overlapping ready vote', (t) async {
+      await usePeers(t);
+      replace();
+      final old = barrier();
+      ready('a', old);
+      final newer = barrier(deviceId: 'a');
+      ready('a', old);
+      ready('b', old);
+      ready('a', newer);
+      await t.pump(const Duration(seconds: 121));
+      expect(plays('a'), [newer.payload['prepare_id']]);
+      expect(plays('b'), [old.payload['prepare_id']]);
+      expect(frames('b', 'prepare'), hasLength(1));
+      expect(p2p.handshake.pending, 0);
+    });
+
+    testWidgets('C02b old timeout cannot replay a superseded ready vote', (t) async {
+      await usePeers(t);
+      replace();
+      state.prepare(playlistId: 'pl', groupId: 'g');
+      final old = frames('a', 'prepare').single;
+      ready('a', old);
+      final current = barrier(deviceId: 'a');
+      // B never replies. Only the short, older session reaches its deadline.
+      await t.pump(const Duration(seconds: 3));
+      final premature = plays('a');
+      ready('a', current);
+      await t.pump(const Duration(seconds: 121));
+      expect(premature, isEmpty);
+      expect(plays('a'), [current.payload['prepare_id']]);
+      expect(plays('b'), isEmpty);
+      expect(p2p.handshake.pending, 0);
+    });
+
+    testWidgets('C03 same job replay cannot complete a newer group barrier', (t) async {
+      await usePeers(t);
+      replace();
+      final old = barrier();
+      ready('a', old);
+      final current = barrier();
+      ready('b', old);
+      ready('b', current);
+      playerFrame('a', 'ready', {
+        'playlist_id': 'pl', 'push_id': current.payload['push_id'], 'ready': true,
+      });
+      final premature = plays('a');
+      ready('a', current);
+      await t.pump(const Duration(seconds: 121));
+      expect(premature, isEmpty);
+      for (final id in ['a', 'b']) {
+        expect(plays(id), [current.payload['prepare_id']]);
+      }
+    });
+
+    for (final field in ['sync_session_id', 'push_id', 'playlist_id', 'group_id']) {
+      testWidgets('C04 READY rejects conflicting $field', (t) async {
+        await usePeers(t);
+        replace(deviceId: 'a');
+        final prep = barrier(deviceId: 'a');
+        ready('a', prep, {field: 'retired'});
+        final premature = plays('a');
+        ready('a', prep, {'sync_session_id': prep.payload['prepare_id']});
+        expect(premature, isEmpty);
+        expect(plays('a'), [prep.payload['prepare_id']]);
+        expect(frames('b'), isEmpty);
+      });
+    }
+
+    testWidgets('C05 stop then reprepare rejects delayed READY and old timeout', (t) async {
+      await usePeers(t);
+      replace(deviceId: 'a');
+      final old = barrier(deviceId: 'a');
+      state.stop(deviceId: 'a');
+      ready('a', old);
+      final current = barrier(deviceId: 'a');
+      ready('a', old);
+      playerFrame('a', 'ready', {
+        'sync_session_id': old.payload['prepare_id'], 'playlist_id': 'pl', 'ready': true,
+      });
+      final premature = plays('a');
+      ready('a', current);
+      await t.pump(const Duration(seconds: 121));
+      expect(premature, isEmpty);
+      expect(frames('a').map((e) => e.type),
+          ['playlist', 'prepare', 'stop', 'prepare', 'play_at']);
+      expect(plays('a'), [current.payload['prepare_id']]);
+      expect(frames('b'), isEmpty);
+    });
+
+    for (final reason in ['stop', 'disconnect', 'offline', 'music', 'standby', 'regroup', 'supersede', 'replace']) {
+      testWidgets('C06 ready sibling starts immediately on $reason', (t) async {
+        await usePeers(t);
+        replace();
+        final old = barrier();
+        ready('a', old);
+        expect(plays('a'), isEmpty);
+        switch (reason) {
+          case 'stop':
+            state.stop(deviceId: 'b');
+            break;
+          case 'disconnect':
+            state.debugIngestDiscovered([peers.first]);
+            break;
+          case 'supersede':
+            barrier(deviceId: 'b');
+            break;
+          case 'replace':
+            replace(deviceId: 'b');
+            break;
+          default:
+            playerFrame('b', 'status', {
+              'online': reason != 'offline',
+              if (reason == 'regroup') 'group_id': 'elsewhere',
+              if (reason == 'music' || reason == 'standby') 'runtime_mode': reason,
+            });
+        }
+        await t.pump();
+        final immediate = plays('a');
+        ready('b', old);
+        await t.pump(const Duration(seconds: 121));
+        expect(immediate, [old.payload['prepare_id']], reason: 'before late READY or timeout');
+        expect(plays('a'), immediate);
+        expect(plays('b'), isEmpty);
+        expect(p2p.handshake.pending, 0);
+      });
+    }
+
+    testWidgets('C07 removing all links together cannot fire an intermediate survivor', (t) async {
+      await usePeers(t);
+      replace();
+      final prep = barrier();
+      // Discovery lists A first. Removing only A would release ready B.
+      ready('b', prep);
+      state.debugIngestDiscovered(const []);
+      await t.pump(const Duration(seconds: 121));
+      expect(plays('a'), isEmpty);
+      expect(plays('b'), isEmpty);
+      expect(p2p.handshake.pending, 0);
+    });
+
+    for (final mode in ['music', 'standby']) {
+      testWidgets('C08 $mode excluded from visual group and unicast prepare', (t) async {
+        await usePeers(t);
+        replace();
+        playerFrame('b', 'status', {'online': true, 'runtime_mode': mode});
+        final prep = barrier();
+        ready('a', prep);
+        final immediate = plays('a');
+        await t.pump(const Duration(seconds: 121));
+        expect(immediate, [prep.payload['prepare_id']]);
+        expect(() => barrier(deviceId: 'b'), throwsStateError);
+        expect(frames('b', 'prepare'), isEmpty);
+        expect(plays('b'), isEmpty);
+        state.stop(deviceId: 'b');
+        expect(frames('b', 'stop').single.to, 'player:b');
+      });
+    }
+
+    testWidgets('C09 nonvisual peer without a job cannot block ordinary prepare', (t) async {
+      await usePeers(t);
+      replace(deviceId: 'a');
+      playerFrame('b', 'status', {'online': true, 'runtime_mode': 'music'});
+      expect(() => state.prepare(playlistId: 'pl', groupId: 'g'), returnsNormally);
+      final prep = frames('a', 'prepare').single;
+      ready('a', prep);
+      expect(plays('a'), [prep.payload['prepare_id']]);
+      expect(frames('b'), isEmpty);
+    });
+
+    testWidgets('C09b leaving visual mode invalidates an already collected vote', (t) async {
+      await usePeers(t);
+      replace();
+      final prep = barrier();
+      ready('a', prep);
+      playerFrame('a', 'status', {'online': true, 'runtime_mode': 'standby'});
+      ready('b', prep);
+      await t.pump(const Duration(seconds: 121));
+      expect(plays('a'), isEmpty);
+      expect(plays('b'), [prep.payload['prepare_id']]);
+    });
+
+    const extraClip = MediaItem(itemId: 'new', type: 'video', name: 'New',
+        url: 'http://media.invalid/new');
+    void adopted({String? pushId = 'adopted', String group = 'g',
+        String? playlistId = 'existing', String? activeId = 'existing',
+        String? activePush, bool online = true, String mode = 'visual'}) {
+      playerFrame('a', 'status', {
+        'online': online, 'group_id': group, 'device_name': 'Panel A',
+        'playlist_id': playlistId, 'push_id': pushId, 'playlist_count': 1,
+        'runtime_mode': mode,
+        if (activeId != null) 'active_playlist': {
+          'playlist_id': activeId, 'group_id': 'former', 'push_id': activePush ?? pushId,
+          'items': [clip.toMap()],
+        },
+      });
+    }
+
+    Future<void> openPush(WidgetTester t, {bool append = false, bool play = true}) async {
+      await showPane(t, Builder(builder: (context) => TextButton(
+        onPressed: () => showPushToDeviceDialog(context, state,
+            state.wallDevices.singleWhere((d) => d.deviceId == 'a'),
+            seedItems: append ? const [extraClip] : null),
+        child: const Text('Open A'),
+      )));
+      await t.tap(find.text('Open A'));
+      await t.pumpAndSettle();
+      if (append) {
+        await t.tap(find.text('追加合并'));
+        await t.pumpAndSettle();
+      }
+      await t.tap(find.text(play ? '缓存完成后播放' : '仅下发并缓存'));
+      await t.pumpAndSettle();
+      expect(find.text('确认推送到「Panel A」？'), findsOneWidget);
+    }
+
+    Future<void> confirmPush(WidgetTester t, {bool play = true}) async {
+      await t.tap(find.text(play ? '缓存完成后播放' : '仅下发并缓存').last);
+      await t.pumpAndSettle();
+    }
+
+    testWidgets('C10 unicast reads the current group again after confirmation', (t) async {
+      await usePeers(t);
+      adopted(group: 'opening');
+      await openPush(t);
+      adopted(group: 'g'); // B also belongs to g. The loaded playlist still says former.
+      await confirmPush(t);
+      final prep = frames('a', 'prepare').single;
+      ready('a', prep);
+      final sent = frames('a');
+      expect(sent.map((e) => e.type), ['playlist', 'cache_prefetch', 'prepare', 'play_at']);
+      expect(sent.map((e) => e.to), everyElement('player:a'));
+      for (final e in sent.where((e) => e.type != 'cache_prefetch')) {
+        expect(e.payload['group_id'], 'g', reason: e.type);
+      }
+      expect(frames('b'), isEmpty);
+      await t.pumpWidget(const SizedBox.shrink());
+    });
+
+    for (final snapshot in [true, false]) {
+      testWidgets('C11 cold append and play keeps adopted identity, active_playlist=$snapshot', (t) async {
+        await usePeers(t);
+        adopted(activeId: snapshot ? 'existing' : null);
+        expect(state.pushGenerationOf('a'), 0);
+        await openPush(t, append: true);
+        await confirmPush(t);
+        expect(frames('a').map((e) => e.type), ['playlist', 'cache_prefetch', 'prepare']);
+        final prep = frames('a', 'prepare').single;
+        ready('a', prep);
+        final sent = frames('a');
+        expect(sent.map((e) => e.type), ['playlist', 'cache_prefetch', 'prepare', 'play_at']);
+        expect(sent.map((e) => e.to), everyElement('player:a'));
+        expect(sent.first.payload['mode'], 'append');
+        expect(sent.first.payload['items'], [extraClip.toMap()]);
+        for (final e in sent.where((e) => e.type != 'cache_prefetch')) {
+          expect(e.payload['playlist_id'], 'existing', reason: e.type);
+          expect(e.payload['push_id'], 'adopted', reason: e.type);
+          expect(e.payload['group_id'], 'g', reason: e.type);
+        }
+        expect(plays('a'), [prep.payload['prepare_id']]);
+        expect(state.pushGenerationOf('a'), 0, reason: 'append did not start a replace job');
+        expect(frames('b'), isEmpty);
+        expect(find.textContaining('推送失败'), findsNothing);
+        await t.pumpWidget(const SizedBox.shrink());
+      });
+    }
+
+    for (final fault in ['missing', 'blank', 'conflict', 'otherPush', 'noPlaylist', 'offline', 'music']) {
+      testWidgets('C12 append and play sends nothing on $fault at confirmation', (t) async {
+        await usePeers(t);
+        adopted();
+        await openPush(t, append: true);
+        adopted(
+          pushId: fault == 'missing' ? null : fault == 'blank' ? '  ' : 'adopted',
+          playlistId: fault == 'noPlaylist' ? null : 'existing',
+          activeId: fault == 'noPlaylist' ? null : fault == 'conflict' ? 'other' : 'existing',
+          activePush: fault == 'otherPush' ? 'different' : null,
+          online: fault != 'offline',
+          mode: fault == 'music' ? 'music' : 'visual',
+        );
+        await confirmPush(t);
+        expect(frames('a'), isEmpty, reason: 'no partial append or prefetch');
+        expect(frames('b'), isEmpty);
+        expect(p2p.handshake.pending, 0);
+        final detail = switch (fault) {
+          'offline' => '离线',
+          'music' => '模式',
+          'conflict' || 'noPlaylist' => '播放列表',
+          _ => 'push_id',
+        };
+        expect(find.textContaining('未追加'), findsOneWidget);
+        final refusal = t.widget<Text>(find.textContaining('未追加'));
+        expect(refusal.data, contains(detail));
+        await t.pumpWidget(const SizedBox.shrink());
+      });
+    }
+
+    testWidgets('C13 cache-only append needs no adopted play identity', (t) async {
+      await usePeers(t);
+      adopted(pushId: null);
+      await openPush(t, append: true, play: false);
+      await confirmPush(t, play: false);
+      expect(frames('a').map((e) => e.type), ['playlist', 'cache_prefetch']);
+      expect(frames('a').first.payload['mode'], 'append');
+      expect(frames('a').first.payload['group_id'], 'g');
+      expect(frames('a').map((e) => e.to), everyElement('player:a'));
+      expect(frames('b'), isEmpty);
+      expect(p2p.handshake.pending, 0);
+      await t.pumpWidget(const SizedBox.shrink());
+    });
   });
 
   testWidgets('P2P cache replies must come from the addressed live player', (t) async {
