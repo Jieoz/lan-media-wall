@@ -21,6 +21,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _port = TextEditingController();
   final _psk = TextEditingController();
   final _mediaUploadToken = TextEditingController();
+  final _mediaEndpoint = TextEditingController();
+  bool _allowInsecureMediaToken = false;
+  String? _mediaError;
   final _ctlId = TextEditingController();
   bool _secure = false;
   bool _pskVisible = false;
@@ -35,6 +38,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _port.dispose();
     _psk.dispose();
     _mediaUploadToken.dispose();
+    _mediaEndpoint.dispose();
     _ctlId.dispose();
     super.dispose();
   }
@@ -46,6 +50,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _port.text = s.brokerPort.toString();
     _psk.text = s.psk;
     _mediaUploadToken.text = s.mediaUploadToken;
+    _mediaEndpoint.text = s.mediaEndpoint;
+    _allowInsecureMediaToken = s.allowInsecureMediaToken;
     _ctlId.text = s.controllerId;
     _secure = s.brokerSecure;
     _mode = s.connectionMode;
@@ -63,15 +69,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
       port = r.port!;
     }
     setState(() => _portError = null);
-    await s.updateSettings(
-      connectionMode: _mode,
-      host: _host.text,
-      port: port,
-      secure: _secure,
-      newPsk: _psk.text,
-      newMediaUploadToken: _mediaUploadToken.text,
-      newControllerId: _ctlId.text,
-    );
+    try {
+      await s.updateSettings(
+        connectionMode: _mode,
+        host: _host.text,
+        port: port,
+        secure: _secure,
+        newPsk: _psk.text,
+        newMediaUploadToken: _mediaUploadToken.text,
+        newMediaEndpoint: _mediaEndpoint.text,
+        newAllowInsecureMediaToken: _allowInsecureMediaToken,
+        newControllerId: _ctlId.text,
+      );
+    } on FormatException catch (e) {
+      if (mounted) setState(() => _mediaError = e.message.toString());
+      return;
+    }
+    if (mounted) setState(() => _mediaError = null);
     if (!mounted) return;
     // 措辞真相(§B)：保存只保证已保存并触发重连，真正的已连接由状态机推进。
     ScaffoldMessenger.of(context).showSnackBar(
@@ -156,11 +170,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('使用 WSS (TLS)'),
-              subtitle: const Text('broker 配置了证书时启用'),
+              subtitle: const Text('仅保护控制链路；媒体 HTTPS 需单独配置'),
               value: _secure,
               onChanged: (v) => setState(() => _secure = v),
             ),
             const SizedBox(height: 4),
+            TextField(
+              controller: _mediaEndpoint,
+              decoration: InputDecoration(
+                labelText: '媒体服务地址（独立 HTTP(S) origin）',
+                hintText: 'https://media.example:9443',
+                helperText: '留空沿用 http://Broker:8773；HTTPS 需服务端/反向代理证书与端口支持',
+                errorText: _mediaError,
+              ),
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('允许媒体 token 经不安全 HTTP 发送'),
+              subtitle: const Text('默认关闭。开启后 LAN 可观察者可窃取 token；WSS 不提供保护'),
+              value: _allowInsecureMediaToken,
+              onChanged: (v) => setState(() => _allowInsecureMediaToken = v),
+            ),
             TextField(
               controller: _mediaUploadToken,
               obscureText: !_mediaUploadTokenVisible,

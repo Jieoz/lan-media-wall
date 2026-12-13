@@ -729,9 +729,9 @@ Future<void> _confirmDeleteGroup(
   );
   if (ok != true) return;
   try {
-    state.deleteGroup(groupId: g.groupId);
+    await state.deleteGroup(groupId: g.groupId);
   } catch (e) {
-    _showCommandFailure(context, '删除分组', e);
+    if (context.mounted) _showCommandFailure(context, '删除分组', e);
   }
 }
 

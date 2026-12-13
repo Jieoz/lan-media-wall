@@ -127,6 +127,9 @@ class P2pCoordinator {
   void Function(String line)? onLog;
 
   final Map<String, WsLink> _links = {};
+  final Set<WsLink> _upgraded = {};
+  final Set<WsLink> _verified = {};
+  final Map<String, _GroupDeletion> _groupDeletions = {};
   final Map<String, _PeerSubs> _subs = {};
   final Map<String, P2pPeer> _peers = {};
   bool _disposed = false;
@@ -138,7 +141,7 @@ class P2pCoordinator {
   /// 每个 key 的当前退避（ms）。首次 1s，翻倍到上限 30s；会话可用后归零。
   final Map<String, int> _reconnectBackoff = {};
 
-  /// 连续握手失败次数。到上限后停拨，等发现列表再次出现该端点才重试。
+  /// 连续握手失败次数（endpoint 键）。重复全量发现不解禁；需移除/手动重试。
   /// 曾经连上又掉线的不计入：那是网络闪断，仍按退避重连。
   final Map<String, int> _handshakeFailures = {};
 
@@ -148,8 +151,11 @@ class P2pCoordinator {
   static const int _handshakeFailStop = 6;
 
   /// 当前已建立直连的 device_id 集合。
-  Set<String> get connectedIds => _links.keys.toSet();
-  int get connectedCount => _links.length;
+  Set<String> get connectedIds => {
+    for (final entry in _links.entries)
+      if (_verified.contains(entry.value)) entry.key,
+  };
+  int get connectedCount => connectedIds.length;
 
   /// Controller-side forget/remove: drop the live P2P connection, pending
   /// reconnect, and locally aggregated status. This is not a remote uninstall;
@@ -188,20 +194,19 @@ class P2pCoordinator {
       final ep = peer == null ? null : _endpoint(peer);
       if (ep == null || !nextByEndpoint.containsKey(ep)) {
         _cancelReconnect(key);
+        if (ep != null) _handshakeFailures.remove(ep);
         _peers.remove(key);
       }
     }
     // 已连端点集合(当前挂在任意 key 下的连接)。
-    final connectedEndpoints = {
-      for (final key in _links.keys)
-        if (_peers[key] != null) _endpoint(_peers[key]!),
-    };
-    // 拨号新端点。发现列表重新出现，清掉「已停拨」计数，允许再试一次。
+    final knownEndpoints = _peers.values.map(_endpoint).toSet();
+    // Identical cache refreshes neither cancel backoff nor release a stopped
+    // endpoint. Only removal/reappearance, endpoint change or explicit retry do.
     for (final entry in nextByEndpoint.entries) {
-      if (connectedEndpoints.contains(entry.key)) continue;
+      if (knownEndpoints.contains(entry.key)) continue;
       final p = entry.value;
       _peers[p.deviceId] = p;
-      _handshakeFailures.remove(p.deviceId);
+      _handshakeFailures.remove(entry.key);
       if (!_links.containsKey(p.deviceId)) _dial(p);
     }
     _emitPeers();
@@ -209,7 +214,7 @@ class P2pCoordinator {
 
   /// 一台对端的连接端点标识（host:port，归一小写去空格）。身份对账的稳定键。
   static String _endpoint(P2pPeer p) =>
-      '${p.host.trim().toLowerCase()}:${p.port}';
+      '${p.secure}:${p.host.trim().toLowerCase()}:${p.port}';
 
   void _dial(P2pPeer peer) {
     if (_disposed) return;
@@ -229,6 +234,9 @@ class P2pCoordinator {
     } catch (e) {
       _log('拨号 ${peer.deviceId}(${peer.uri}) 失败: $e');
       _emitPeerState(peer.deviceId, PeerLinkState.failed, '拨号失败: $e');
+      final ep = _endpoint(peer);
+      _handshakeFailures[ep] = (_handshakeFailures[ep] ?? 0) + 1;
+      _scheduleReconnect(peer.deviceId);
       return;
     }
     _links[peer.deviceId] = link;
@@ -249,8 +257,14 @@ class P2pCoordinator {
     // 捕获拨号时的占位 key——身份归一(重绑定)后这条 link 已挂到真实 device_id,
     // 若仍按占位 key 清理会漏删/错删,留下孤儿连接(设备墙恒显已连的幽灵卡)。
     final textSub = link.textStream.listen(
-      (text) => _onText(_keyForLink(link) ?? peer.deviceId, text),
-      onError: (Object e) => _onLinkError(_keyForLink(link) ?? peer.deviceId, e),
+      (text) {
+        final key = _keyForLink(link);
+        if (key != null) _onText(key, text);
+      },
+      onError: (Object e) {
+        final key = _keyForLink(link);
+        if (key != null) _onLinkError(key, e);
+      },
       onDone: () => _onLinkDone(
         _keyForLink(link) ?? peer.deviceId,
         link: link,
@@ -260,7 +274,10 @@ class P2pCoordinator {
     // 二进制帧只承载缩略图 JPEG；交给该连接的 [ThumbPairing] 与前一帧 thumb_meta
     // 配对（onError/onDone 由 text 订阅统一处理连接生命周期，这里不重复上报）。
     final binarySub = link.binaryStream.listen(
-      (bytes) => _thumbsFor(_keyForLink(link) ?? peer.deviceId)?.onBinary(bytes),
+      (bytes) {
+        final key = _keyForLink(link);
+        if (key != null) _thumbsFor(key)?.onBinary(bytes);
+      },
       cancelOnError: false,
     );
     _subs[peer.deviceId] =
@@ -268,10 +285,10 @@ class P2pCoordinator {
     link.ready.then((_) {
       final key = _keyForLink(link);
       if (key == null) return; // 已被替换/断开
+      _upgraded.add(link);
       _log('已连接被控端 ${peer.deviceName ?? peer.deviceId}(${peer.uri})');
       // HTTP upgrade only proves the socket opened. Keep accumulated backoff
       // until a verified application frame proves a stable session.
-      _emitPeerState(key, PeerLinkState.connected, null);
       _sendHello(key);
       _emitPeers();
     }).catchError((Object e) {
@@ -279,7 +296,6 @@ class P2pCoordinator {
       if (!identical(_links[key], link)) return;
       _log('握手失败 $key: $e');
       _emitPeerState(key, PeerLinkState.failed, '握手失败: $e');
-      _handshakeFailures[key] = (_handshakeFailures[key] ?? 0) + 1;
       _onLinkDone(key, link: link);
     });
   }
@@ -331,11 +347,17 @@ class P2pCoordinator {
     if (link == null) return;
     final sub = _subs.remove(from);
     final peer = _peers.remove(from);
+    final previousBackoff = _reconnectBackoff.remove(from);
+    _cancelReconnectTimer(from);
+    if (previousBackoff != null) _reconnectBackoff[to] = previousBackoff;
     // 去重:真实 id 已有另一条连接(重复拨号/重连窗口) → 关掉旧的,新连接接管该 id。
     if (_links.containsKey(to)) {
       _log('身份归一去重: $to 已有连接,关闭旧连接保留新连接($from)');
       _subs.remove(to)?.cancel();
-      _links.remove(to)?.close();
+      final replaced = _links.remove(to);
+      _upgraded.remove(replaced);
+      _verified.remove(replaced);
+      replaced?.close();
       _cancelReconnect(to);
     }
     _links[to] = link;
@@ -374,8 +396,11 @@ class P2pCoordinator {
   void _disconnect(String deviceId, {bool removeStatus = false}) {
     _subs.remove(deviceId)?.cancel();
     final link = _links.remove(deviceId);
+    _upgraded.remove(link);
+    _verified.remove(link);
     link?.close();
-    _peers.remove(deviceId);
+    final peer = _peers.remove(deviceId);
+    if (peer != null) _handshakeFailures.remove(_endpoint(peer));
     _cancelReconnect(deviceId);
     if (removeStatus) {
       aggregator.remove(deviceId);
@@ -397,15 +422,14 @@ class P2pCoordinator {
   /// 还在）且尚无待重连定时器时才排；重连前 [_dial] 会再按端点去重，防双连接。
   void _scheduleReconnect(String deviceId) {
     if (_disposed) return;
-    final fails = _handshakeFailures[deviceId] ?? 0;
+    final peer = _peers[deviceId];
+    if (peer == null) return;
+    final fails = _handshakeFailures[_endpoint(peer)] ?? 0;
     if (fails >= _handshakeFailStop) {
-      _log('停止重连 $deviceId：连续握手失败 $fails 次，等重新发现后再试');
+      _log('停止重连 $deviceId：连续会话失败 $fails 次，需移除后重新发现或手动重连');
       _cancelReconnect(deviceId);
-      _peers.remove(deviceId);
       return;
     }
-    final peer = _peers[deviceId];
-    if (peer == null) return; // 已被 _disconnect 移除 → 不再期望连接
     if (_reconnectTimers.containsKey(deviceId)) return; // 已在排队
     if (_hasLinkForEndpoint(_endpoint(peer))) return; // 端点已另有活连接
     final delay = _reconnectBackoff[deviceId] ?? _reconnectMinMs;
@@ -451,17 +475,23 @@ class P2pCoordinator {
       _log('忽略旧连接关闭 $deviceId：replacement 仍为当前连接');
       return;
     }
-    final wasConnected = true;
+    final wasConnected = _verified.remove(link);
+    _upgraded.remove(link);
+    final peer = _peers[deviceId];
+    if (!wasConnected && peer != null) {
+      final ep = _endpoint(peer);
+      _handshakeFailures[ep] = (_handshakeFailures[ep] ?? 0) + 1;
+    }
     final currentSubs = _subs[deviceId];
     if (currentSubs != null && identical(currentSubs.link, link)) {
       _subs.remove(deviceId)?.cancel();
     }
     _links.remove(deviceId);
+    link.close();
     aggregator.markOffline(deviceId);
     // 曾连上又断开 → 失败态（掉线）；从未连上的（拨号即失败）已在 _dial 上报。
-    if (wasConnected) {
-      _emitPeerState(deviceId, PeerLinkState.failed, '连接断开 ($detail)');
-    }
+    _emitPeerState(deviceId, PeerLinkState.failed,
+        '${wasConnected ? "连接断开" : "应用会话未验证"} ($detail)');
     // 任务 C：断线主动重连（带退避）。仅当该端点仍被期望连接（未被 _disconnect
     // 移除）时才排——靠 UDperiodic discover 才重连有状态空档，这里补上主动重连。
     _scheduleReconnect(deviceId);
@@ -475,6 +505,8 @@ class P2pCoordinator {
   void handleFrame(String deviceId, String text) => _onText(deviceId, text);
 
   void _onText(String arrivalKey, String text) {
+    final link = _links[arrivalKey];
+    if (link == null || _disposed || !_upgraded.contains(link)) return;
     final Envelope env;
     try {
       env = Envelope.fromJson(text);
@@ -487,29 +519,44 @@ class P2pCoordinator {
       _log('入站验签失败($arrivalKey ${env.type}): $vr');
       return;
     }
-    // A verified application frame, unlike HTTP upgrade, proves this session is
-    // usable. Reset only now so repeated upgrade→1013 retains exponential delay.
-    _reconnectBackoff.remove(arrivalKey);
-    _handshakeFailures.remove(arrivalKey);
+    final realId = _realIdOf(env);
+    final peer = _peers[arrivalKey];
+    if (realId != null && env.from != 'player:$realId') {
+      _log('丢弃发送者与设备身份不符的应用帧($arrivalKey)');
+      return;
+    }
+    final placeholder = peer != null && arrivalKey.endsWith(':${peer.port}');
+    if (realId != null && realId != arrivalKey && !placeholder) {
+      _log('丢弃设备身份不符的应用帧($arrivalKey/$realId)');
+      return;
+    }
     // 根因 A 修复:身份归一。占位 key(host:port)承载的连接,一旦帧里带出真实
     // device_id(status/ready 的 payload.device_id,或 welcome 的 from=player:<id>),
     // 就把连接从占位 key 重绑定到真实 id,使 connectedIds 与 WallAggregator/
     // GroupExpander 用的 device_id 归一到同一命名空间。归一后:组扇出求交集正常命中、
     // 握手会话目标集用真实 id → ready 匹配成功 → play_at 正常下发(不再黑屏)。
     final deviceId = _maybeRebind(arrivalKey, env);
+    if ((env.type == 'welcome' || env.type == 'status') && realId != null) {
+      _verified.add(link);
+      _reconnectBackoff.remove(arrivalKey);
+      if (peer != null) _handshakeFailures.remove(_endpoint(peer));
+      _emitPeerState(deviceId, PeerLinkState.connected, null);
+      _emitPeers();
+    }
     switch (env.type) {
       case 'welcome':
         _log('被控端 $deviceId welcome(topology=${env.payload['topology']})');
         final snap = (env.payload['snapshot'] as Map?)?.cast<String, dynamic>();
         if (snap != null) {
           for (final d in WallSnapshot.fromMap(snap).devices) {
-            aggregator.mergeStatus(d, seenAt: _now());
+            if (d.deviceId == deviceId) aggregator.mergeStatus(d, seenAt: _now());
           }
           _emitWall();
         }
         break;
       case 'status':
         aggregator.mergeStatus(DeviceStatus.fromMap(env.payload), seenAt: _now());
+        _confirmGroupDeletion(deviceId, env.payload['group_id'], link);
         _emitWall();
         break;
       case 'time_sync':
@@ -609,6 +656,13 @@ class P2pCoordinator {
   /// 返回成功写入活连接的精确设备集合；不是设备执行 ACK。
   Set<String> sendTargets(String type,
       {required String to, Map<String, dynamic> payload = const {}}) {
+    if (const {'configure_device', 'transport_configure', 'rotate_device_key'}
+        .contains(type)) {
+      final id = payload['device_id'];
+      if (id is! String || id.isEmpty || to != 'player:$id') {
+        throw ArgumentError('设备配置必须使用与 payload 一致的单播目标');
+      }
+    }
     if (_handleLocalGroupCommand(type, payload)) return const {'broker'};
     final devices = aggregator.snapshot(serverTime: clock.serverTime()).devices;
     final targets = GroupExpander.expand(
@@ -662,15 +716,74 @@ class P2pCoordinator {
       case 'delete_group':
         final groupId = _asStr(payload['group_id']).trim();
         if (groupId.isEmpty) return true;
-        aggregator.deleteGroup(
-          groupId,
-          reassignTo: _asStr(payload['reassign_to'], 'default'),
-        );
-        _emitWall();
-        _log('p2p 本地删除分组 $groupId');
+        deleteGroup(groupId,
+            reassignTo: _asStr(payload['reassign_to'], 'default'))
+            .catchError((Object e) { _log('删除分组失败: $e'); });
         return true;
       default:
         return false;
+    }
+  }
+
+  /// v1 assign_group has no correlated ACK. A later status on the exact live
+  /// member link is the readback; no optimistic local group rewrite is allowed.
+  Future<void> deleteGroup(String groupId, {String reassignTo = 'default'}) {
+    if (groupId.isEmpty || groupId == 'default' || reassignTo.isEmpty ||
+        reassignTo == groupId) {
+      return Future.error(ArgumentError('不能删除默认组或迁移到原组'));
+    }
+    final existing = _groupDeletions[groupId];
+    if (existing != null) return existing.done.future;
+    final members = aggregator.snapshot(serverTime: clock.serverTime()).devices
+        .where((d) => d.groupId == groupId).toList();
+    if (members.any((d) => !d.online || !connectedIds.contains(d.deviceId))) {
+      return Future.error(StateError('分组有离线/未验证成员，不能确认删除'));
+    }
+    if (members.isEmpty) {
+      aggregator.deleteGroup(groupId, reassignTo: reassignTo);
+      _emitWall();
+      return Future.value();
+    }
+    // Keep metadata visible until EVERY member's authoritative status moves.
+    aggregator.createGroup(groupId);
+    final pending = _GroupDeletion(reassignTo,
+        {for (final d in members) d.deviceId: _links[d.deviceId]!});
+    _groupDeletions[groupId] = pending;
+    pending.timer = Timer(const Duration(seconds: 8), () {
+      _groupDeletions.remove(groupId);
+      pending.done.completeError(StateError('成员分组回读超时：${pending.links.keys.join(", ")}；原分组保留'));
+    });
+    try {
+      for (final d in members) {
+        if (!_sendTo(d.deviceId, 'assign_group', to: 'player:${d.deviceId}',
+            payload: Commands.assignGroup(deviceId: d.deviceId, groupId: reassignTo))) {
+          throw StateError('成员 ${d.deviceId} 未投递，原分组保留');
+        }
+      }
+    } catch (e, stack) {
+      pending.timer?.cancel();
+      _groupDeletions.remove(groupId);
+      pending.done.completeError(e, stack);
+    }
+    return pending.done.future;
+  }
+
+  void _confirmGroupDeletion(String id, Object? group, WsLink link) {
+    for (final entry in _groupDeletions.entries.toList()) {
+      final pending = entry.value;
+      if (!identical(pending.links[id], link) || group != pending.target) continue;
+      pending.links.remove(id);
+      if (pending.links.isNotEmpty) continue;
+      final remaining = aggregator.snapshot(serverTime: clock.serverTime()).devices
+          .any((d) => d.groupId == entry.key);
+      pending.timer?.cancel();
+      _groupDeletions.remove(entry.key);
+      if (remaining) {
+        pending.done.completeError(StateError('分组成员已变化，原分组保留'));
+      } else {
+        aggregator.deleteGroup(entry.key, reassignTo: pending.target);
+        pending.done.complete();
+      }
     }
   }
 
@@ -792,6 +905,15 @@ class P2pCoordinator {
 
   void dispose() {
     _disposed = true;
+    for (final deletion in _groupDeletions.values) {
+      deletion.timer?.cancel();
+      if (!deletion.done.isCompleted) {
+        deletion.done.completeError(StateError('控制端已关闭，删除分组未确认'));
+      }
+    }
+    _groupDeletions.clear();
+    _upgraded.clear();
+    _verified.clear();
     for (final t in _reconnectTimers.values) {
       t.cancel();
     }
@@ -823,6 +945,14 @@ class P2pCoordinator {
 
 /// 一条 p2p 直连的订阅集合：文本帧 + 二进制帧（缩略图）两条订阅，加上该连接的
 /// 缩略图两帧配对状态机 [ThumbPairing]。随 link 一起建立/迁移（身份归一）/关闭。
+class _GroupDeletion {
+  _GroupDeletion(this.target, this.links);
+  final String target;
+  final Map<String, WsLink> links;
+  final Completer<void> done = Completer<void>();
+  Timer? timer;
+}
+
 class _PeerSubs {
   _PeerSubs({required this.link, required this.text, required this.binary, required this.thumbs});
 

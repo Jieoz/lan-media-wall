@@ -249,8 +249,8 @@ class EnvelopeCodec {
   ///  - [KeyMode.derived] 且持 PSK：派生 `from` 的 device_key。
   ///  - [KeyMode.derived] 且本端只持自己的 [deviceKeyHex]：仅当被验帧 `from` 恰为本端
   ///    [fromAddress] 时可用该 key（回环自检）；其它 `from` 无法派生 → 返回 null（验签失败）。
-  List<int>? _verifyKey(String from) {
-    if (keyMode == KeyMode.global) return utf8.encode(psk);
+  List<int>? _verifyKey(String from, {KeyMode? mode}) {
+    if ((mode ?? keyMode) == KeyMode.global) return utf8.encode(psk);
     if (_hasPsk) return deriveDeviceKey(psk, from);
     final dk = deviceKeyHex;
     if (from == fromAddress && dk != null && dk.isNotEmpty) {
@@ -311,8 +311,8 @@ class EnvelopeCodec {
   ///
   /// **泄露隔离（§17.5）**：用 identity-A 的 key 去签一个 `from=identity-B` 的帧时，本方法
   /// 按 `from=B` 派生 key 重算 → 与攻击者用 A 算出的 sig 必不相等 → 返回 false（丢弃）。
-  bool checkSig(Envelope e) {
-    final key = _verifyKey(e.from);
+  bool checkSig(Envelope e, {KeyMode? mode}) {
+    final key = _verifyKey(e.from, mode: mode);
     if (key == null || key.isEmpty) return false; // 无法派生该 from 的 key → 验签失败
     final expected = hmacHexWithKey(
         key,
@@ -342,8 +342,10 @@ class EnvelopeCodec {
   }
 
   /// 完整校验入站信封：签名（按 authMode） → 时效 → 去重。
-  VerifyError verify(Envelope e, {int? now}) {
-    if (!acceptSig(e)) return VerifyError.badSig;
+  VerifyError verify(Envelope e, {int? now, AuthMode? auth, KeyMode? key}) {
+    final policy = auth ?? authMode;
+    if (policy.shouldVerify(sigPresent: e.sig.isNotEmpty) &&
+        !checkSig(e, mode: key)) return VerifyError.badSig;
     final t = now ?? nowMs();
     final window = _hadFirstFrame ? tsWindowMs : firstWindowMs;
     if ((t - e.ts).abs() > window) return VerifyError.expired;

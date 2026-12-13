@@ -77,8 +77,9 @@ void main() {
 
   // 用注入 codec 把一帧 envelope 序列化（模拟 player 发来的帧）。
   String frame(EnvelopeCodec codec, String type, Map<String, dynamic> payload,
-      {String from = 'player:x'}) {
-    return codec.build(type: type, to: 'controller:c1', from: from, payload: payload).toJson();
+      {String? from}) {
+    final sender = from ?? 'player:${payload['device_id'] ?? 'x'}';
+    return codec.build(type: type, to: 'controller:c1', from: sender, payload: payload).toJson();
   }
 
   group('P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3)', () {
@@ -98,7 +99,7 @@ void main() {
         const P2pPeer(deviceId: 'a', host: '10.0.0.1', port: 8770),
         const P2pPeer(deviceId: 'b', host: '10.0.0.2', port: 8770),
       ]);
-      expect(coord.connectedCount, 2);
+      expect(coord.connectedCount, 0); // Dialing alone is not verified.
       // 完成握手 → 发 hello
       for (final l in links.values) {
         l.completeReady();
@@ -518,8 +519,8 @@ void main() {
           [const P2pPeer(deviceId: '10.10.8.160:8770', host: '10.10.8.160', port: 8770)]);
       link.completeReady();
       await Future<void>.delayed(Duration.zero);
-      // 归一前:connectedIds 是占位命名空间。
-      expect(coord.connectedIds, {'10.10.8.160:8770'});
+      // HTTP upgrade alone is not an application session.
+      expect(coord.connectedIds, isEmpty);
 
       // welcome 从 from=player:<真实id> 带出真实 device_id。
       coord.handleFrame(
@@ -739,9 +740,12 @@ void main() {
         );
         coord.setPeers([const P2pPeer(deviceId: 'a', host: 'h', port: 8770)]);
         expect(dialCount, 1);
-        expect(coord.connectedCount, 1);
+        expect(coord.connectedCount, 0);
         created.last.completeReady();
         async.flushMicrotasks();
+        created.last.inject(frame(openCodec(), 'welcome', {}, from: 'player:a'));
+        async.flushMicrotasks();
+        expect(coord.connectedCount, 1);
 
         // 断线：关 text+binary 流 → onDone → 协调端排一次退避重连。
         created.last.drop();
@@ -755,6 +759,11 @@ void main() {
         // 过退避 → 主动重拨同一端点 → 新连接建立。
         async.elapse(const Duration(milliseconds: 600));
         expect(dialCount, 2);
+        expect(coord.connectedCount, 0);
+        created.last.completeReady();
+        async.flushMicrotasks();
+        created.last.inject(frame(openCodec(), 'welcome', {}, from: 'player:a'));
+        async.flushMicrotasks();
         expect(coord.connectedCount, 1);
         expect(created.length, 2);
 
@@ -782,6 +791,8 @@ void main() {
         );
         coord.setPeers([const P2pPeer(deviceId: 'a', host: 'h', port: 8770)]);
         link.completeReady();
+        async.flushMicrotasks();
+        link.inject(frame(openCodec(), 'welcome', {}, from: 'player:a'));
         async.flushMicrotasks();
         expect(dialCount, 1);
         expect(coord.connectedCount, 1);
@@ -820,6 +831,8 @@ void main() {
         created.last.completeReady();
         async.flushMicrotasks();
 
+        created.last.inject(frame(openCodec(), 'welcome', {}, from: 'player:a'));
+        async.flushMicrotasks();
         old.failReady(StateError('delayed old handshake failure'));
         async.flushMicrotasks();
         expect(coord.connectedCount, 1);
@@ -867,7 +880,7 @@ void main() {
       });
     });
 
-    test('连续握手失败 6 次后停止重连，发现列表再次出现才再拨', () {
+    test('连续握手失败 6 次后停止重连，明确移除后再出现才再拨', () {
       fakeAsync((async) {
         var dialCount = 0;
         final created = <FakeWsLink>[];
@@ -900,6 +913,9 @@ void main() {
         async.elapse(const Duration(seconds: 120));
         expect(dialCount, 6);
 
+        coord.setPeers([peer]);
+        expect(dialCount, 6); // A repeated full cache is not reappearance.
+        coord.setPeers(const []);
         coord.setPeers([peer]);
         expect(dialCount, 7);
         coord.dispose();

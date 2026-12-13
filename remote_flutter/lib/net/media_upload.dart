@@ -21,6 +21,25 @@ class MediaUpload {
 
   static const int mediaPort = 8773; // broker 媒体库端口(§20.1)
 
+  static Uri brokerMediaUri({required String brokerHost, required String path,
+    int port = mediaPort, String mediaEndpoint = '', String uploadToken = '',
+    bool allowInsecureToken = false}) {
+    final base = mediaEndpoint.trim().isEmpty
+        ? Uri(scheme: 'http', host: brokerHost.replaceAll(RegExp(r'^\[|\]$'), ''), port: port)
+        : Uri.parse(mediaEndpoint.trim());
+    if (!const {'http', 'https'}.contains(base.scheme) || base.host.isEmpty ||
+        base.userInfo.isNotEmpty || base.hasQuery || base.hasFragment ||
+        (base.path.isNotEmpty && base.path != '/')) {
+      throw const FormatException('媒体服务必须为无凭据、查询或路径的 HTTP(S) origin');
+    }
+    final loopback = InternetAddress.tryParse(base.host)?.isLoopback ?? false;
+    if (uploadToken.trim().isNotEmpty && base.scheme != 'https' &&
+        !loopback && !allowInsecureToken) {
+      throw StateError('媒体 token 需要 HTTPS，或显式许可不安全 HTTP；WSS 不保护媒体上传');
+    }
+    return base.replace(path: path);
+  }
+
   /// 计算文件的 sha256(hex) 与大小 —— 两种模式都需要,供被控端完整性校验(§20.3)。
   static Future<({String sha256, int size})> digestFile(File f) async {
     final len = await f.length();
@@ -41,16 +60,25 @@ class MediaUpload {
     int? durationMs,
     int port = mediaPort,
     String uploadToken = '',
+    String mediaEndpoint = '',
+    bool allowInsecureToken = false,
     void Function(int sent, int total)? onProgress,
   }) async {
+    // Validate token transport before opening a client or reading the payload.
+    brokerMediaUri(brokerHost: brokerHost, path: '/', port: port,
+        mediaEndpoint: mediaEndpoint, uploadToken: uploadToken,
+        allowInsecureToken: allowInsecureToken);
     final d = await digestFile(file);
     final ext = _extOf(file.path);
     final path = ext.isEmpty ? '/media/${d.sha256}' : '/media/${d.sha256}.$ext';
-    final uri = Uri.parse('http://$brokerHost:$port$path');
+    final uri = brokerMediaUri(brokerHost: brokerHost, path: path, port: port,
+        mediaEndpoint: mediaEndpoint, uploadToken: uploadToken,
+        allowInsecureToken: allowInsecureToken);
 
     final client = HttpClient();
     try {
       final req = await client.putUrl(uri);
+      req.followRedirects = false; // Never forward credentials to another origin.
       req.headers.contentType = ContentType.binary;
       req.headers.contentLength = d.size;
       if (uploadToken.trim().isNotEmpty) {
@@ -509,6 +537,9 @@ class LocalMediaServer {
   final int _maxQueuedRequests;
   final MediaStreamFactory _streamFactory;
   HttpServer? _server;
+  Future<void>? _starting;
+  Future<void>? _stopping;
+  int _generation = 0;
   MediaRequestGate? _requestGate;
   final Map<String, _Served> _files = {};
   String _host = '';
@@ -520,9 +551,28 @@ class LocalMediaServer {
 
   /// Starts a fresh server lifecycle. Every start gets a new admission gate, so
   /// requests cancelled by [stop] can never leak into a restarted generation.
-  Future<void> start({required String bindHost, int port = 0}) async {
-    if (_server != null) return;
+  Future<void> start({required String bindHost, int port = 0}) {
+    final stopping = _stopping;
+    if (stopping != null) {
+      return stopping.then((_) => start(bindHost: bindHost, port: port));
+    }
+    if (_server != null) return Future.value();
+    if (_starting != null) return _starting!;
+    final generation = _generation;
+    late final Future<void> future;
+    future = _start(bindHost, port, generation).whenComplete(() {
+      if (identical(_starting, future)) _starting = null;
+    });
+    _starting = future;
+    return future;
+  }
+
+  Future<void> _start(String bindHost, int port, int generation) async {
     final server = await HttpServer.bind(InternetAddress.anyIPv4, port);
+    if (generation != _generation) {
+      await server.close(force: true);
+      return;
+    }
     final gate = MediaRequestGate(
       _maxConcurrentStreams,
       maxQueued: _maxQueuedRequests,
@@ -632,14 +682,25 @@ class LocalMediaServer {
     }
   }
 
-  Future<void> stop() async {
+  Future<void> stop() {
+    if (_stopping != null) return _stopping!;
+    _generation++;
+    final starting = _starting;
     final server = _server;
     final gate = _requestGate;
     _server = null;
     _requestGate = null;
     _files.clear();
     gate?.close();
-    await server?.close(force: true);
+    late final Future<void> future;
+    future = (() async {
+      await server?.close(force: true);
+      try { await starting; } catch (_) { /* Failed bind owns no listener. */ }
+    })().whenComplete(() {
+      if (identical(_stopping, future)) _stopping = null;
+    });
+    _stopping = future;
+    return future;
   }
 }
 

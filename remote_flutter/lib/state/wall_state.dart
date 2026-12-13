@@ -30,6 +30,8 @@ class _Keys {
   static const secure = 'settings.broker_secure';
   static const psk = 'settings.psk';
   static const mediaUploadToken = 'settings.media_upload_token';
+  static const mediaEndpoint = 'settings.media_endpoint';
+  static const allowInsecureMediaToken = 'settings.allow_insecure_media_token';
   static const controllerId = 'settings.controller_id';
   static const connectionMode = 'settings.connection_mode';
 }
@@ -96,6 +98,8 @@ class WallState extends ChangeNotifier {
   bool brokerSecure = false;
   String psk = '';
   String mediaUploadToken = '';
+  String mediaEndpoint = '';
+  bool allowInsecureMediaToken = false;
   String controllerId = '';
 
   /// 操作员选择的连接方式（§B）。默认 autoP2p（P2P 优先）；迁移见 [_loadSettings]。
@@ -143,6 +147,7 @@ class WallState extends ChangeNotifier {
   KeyMode _keyMode = KeyMode.global;
 
   WallSnapshot _wall = const WallSnapshot();
+  int _snapshotGeneration = 0;
   final Map<String, Uint8List> _thumbs = {};
   final Map<String, int> _thumbSeq = {};
   final Map<String, String> _thumbSession = {};
@@ -322,6 +327,27 @@ class WallState extends ChangeNotifier {
   void debugIngestWall(WallSnapshot snap) => _onWall(snap);
 
   @visibleForTesting
+  void debugAttachLinks({required EnvelopeCodec codec, required BrokerClient broker,
+    required Discovery discovery, required P2pCoordinator p2p}) {
+    _codec = codec;
+    _broker = broker;
+    _discovery = discovery;
+    _p2p = p2p;
+    _linksReady = true;
+    _inited = true;
+    _p2p.onPeers = _onP2pPeers;
+    _p2p.onPeerState = _onPeerState;
+    _p2p.onPeerIdentified = _onPeerIdentified;
+    _p2p.onConfigPatchResult = _onConfigPatchResult;
+    _broker.onConfigPatchResult = _onConfigPatchResult;
+    _discovery.onDevices = _onDiscovered;
+    _bindSnapshotCallbacks();
+  }
+
+  @visibleForTesting
+  void debugIngestDiscovered(List<AnnounceInfo> devices) => _onDiscovered(devices);
+
+  @visibleForTesting
   void debugClearPushJob(Iterable<String> deviceIds) =>
       _clearPushJob(deviceIds);
 
@@ -391,8 +417,8 @@ class WallState extends ChangeNotifier {
       // 例外（fail-closed）：该设备正在重建 transport 时，Broker 注册表的 online
       // 会在其自身过期窗口内继续报 true，不能据此宣称可达。
       final migrating = _transportMigration.isMigrating(d.deviceId);
-      final trustBrokerOnline = d.online && !migrating;
-      final phase = _linkPhase[d.deviceId] ??
+      final trustBrokerOnline = !isP2p && d.online && !migrating;
+      final phase = _currentPeerPhase(d.deviceId) ??
           (trustBrokerOnline ? LinkPhase.connected : LinkPhase.discovered);
       AnnounceInfo? discovered;
       for (final a in _discovered) {
@@ -407,8 +433,8 @@ class WallState extends ChangeNotifier {
         // 迁移窗口内不让 Broker 的 online 覆盖本地观测到的相位（此前无条件覆盖，
         // 会把正在重连的设备画成“已连接”，并抹掉直连回调记录的 connecting/failed）。
         phase: migrating
-            ? (_linkPhase[d.deviceId] ?? LinkPhase.connecting)
-            : (d.online ? LinkPhase.connected : phase),
+            ? (_currentPeerPhase(d.deviceId) ?? LinkPhase.connecting)
+            : (trustBrokerOnline ? LinkPhase.connected : phase),
         status: d,
         ip: discovered?.ip ?? '',
         error: _linkError[d.deviceId],
@@ -427,12 +453,19 @@ class WallState extends ChangeNotifier {
       out.add(WallDevice(
         deviceId: id,
         deviceName: a.deviceName.isNotEmpty ? a.deviceName : id,
-        phase: _linkPhase[id] ?? LinkPhase.discovered,
+        phase: _currentPeerPhase(id) ?? LinkPhase.discovered,
         ip: a.ip,
         error: _linkError[id],
       ));
     }
     return out;
+  }
+
+  LinkPhase? _currentPeerPhase(String id) {
+    final phase = _linkPhase[id];
+    if (isP2p && phase == LinkPhase.connected &&
+        (!_linksReady || !_p2p.connectedIds.contains(id))) return LinkPhase.discovered;
+    return phase;
   }
 
   /// 由当前连接信息生成一张配对 URI（§15 + §17.4）。
@@ -591,6 +624,7 @@ class WallState extends ChangeNotifier {
       ..onMusicPlaylistResult = _onMusicPlaylistResult
       ..onLog = _pushLog;
     _linksReady = true;
+    _bindSnapshotCallbacks();
 
     await _discovery.start();
     if (_disposed) {
@@ -631,6 +665,8 @@ class WallState extends ChangeNotifier {
     brokerSecure = prefs.getBool(_Keys.secure) ?? false;
     psk = prefs.getString(_Keys.psk) ?? '';
     mediaUploadToken = prefs.getString(_Keys.mediaUploadToken) ?? '';
+    mediaEndpoint = prefs.getString(_Keys.mediaEndpoint) ?? '';
+    allowInsecureMediaToken = prefs.getBool(_Keys.allowInsecureMediaToken) ?? false;
     controllerId = prefs.getString(_Keys.controllerId) ?? '';
     if (controllerId.isEmpty) {
       controllerId = 'ctl-${uuid4().substring(0, 8)}';
@@ -656,10 +692,23 @@ class WallState extends ChangeNotifier {
     bool? secure,
     String? newPsk,
     String? newMediaUploadToken,
+    String? newMediaEndpoint,
+    bool? newAllowInsecureMediaToken,
     String? newControllerId,
     ConnectionMode? connectionMode,
   }) async {
     final prefs = await SharedPreferences.getInstance();
+    final nextMediaEndpoint = newMediaEndpoint?.trim() ?? mediaEndpoint;
+    MediaUpload.brokerMediaUri(brokerHost: 'validation.invalid', path: '/',
+        mediaEndpoint: nextMediaEndpoint);
+    if (newMediaEndpoint != null) {
+      mediaEndpoint = nextMediaEndpoint;
+      await prefs.setString(_Keys.mediaEndpoint, mediaEndpoint);
+    }
+    if (newAllowInsecureMediaToken != null) {
+      allowInsecureMediaToken = newAllowInsecureMediaToken;
+      await prefs.setBool(_Keys.allowInsecureMediaToken, allowInsecureMediaToken);
+    }
     if (connectionMode != null) {
       _connectionMode = connectionMode;
       await prefs.setString(_Keys.connectionMode, connectionMode.storeKey);
@@ -720,14 +769,16 @@ class WallState extends ChangeNotifier {
       }
     }
     // 无 broker → p2p：对每台发现到的被控端各开一条 WS（§14.3）。
-    if (_discovered.isNotEmpty) {
-      _enterP2p();
-    } else {
+    _enterP2p();
+    if (_discovered.isEmpty) {
       _pushLog('暂未发现协调端/被控端，等待发现…');
     }
   }
 
   void _enterBroker(String host, int port, bool secure) {
+    if (_topology == Topology.p2p || _brokerTarget != '$host:$port:$secure') {
+      _resetSnapshotOwnership();
+    }
     if (_topology == Topology.p2p) {
       _p2p.setPeers(const []); // 退出 p2p，断开直连
       _p2pPeers = 0;
@@ -737,7 +788,7 @@ class WallState extends ChangeNotifier {
     final wasP2p = _topology == Topology.p2p;
     _topology = Topology.dedicated;
     // 同一目标且已在连接/已连，避免重复 connect 触发退避重置。
-    if (target == _brokerTarget && !wasP2p) {
+    if (target == _brokerTarget && !wasP2p && _broker.wantsConnection) {
       notifyListeners();
       return;
     }
@@ -748,6 +799,7 @@ class WallState extends ChangeNotifier {
 
   void _enterP2p() {
     final wasBroker = _topology != Topology.p2p;
+    if (wasBroker) _resetSnapshotOwnership();
     _topology = Topology.p2p;
     if (wasBroker) {
       _broker.disconnect();
@@ -815,11 +867,32 @@ class WallState extends ChangeNotifier {
       _evaluateTopology();
     } else {
       _broker.disconnect();
+      _brokerTarget = '';
       _evaluateTopology();
     }
   }
 
   // ---- 入站回调 ----
+  void _bindSnapshotCallbacks() {
+    final generation = _snapshotGeneration;
+    _broker.onWall = (snap) {
+      if (!_disposed && !isP2p && generation == _snapshotGeneration) _onWall(snap);
+    };
+    _p2p.onWall = (snap) {
+      if (!_disposed && isP2p && generation == _snapshotGeneration) _onWall(snap);
+    };
+  }
+
+  void _resetSnapshotOwnership() {
+    _snapshotGeneration++;
+    _wall = WallSnapshot(serverTime: _wall.serverTime, groups: _wall.groups,
+        devices: _wall.devices.map((d) => d.copyWith(online: false)).toList());
+    _linkPhase.clear();
+    _linkError.clear();
+    _thumbs.clear();
+    _bindSnapshotCallbacks();
+  }
+
   void _onWall(WallSnapshot snap) {
     _wall = snap;
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -1338,6 +1411,10 @@ class WallState extends ChangeNotifier {
 
   Set<String>? _send(String type, Map<String, dynamic> payload,
       {String? groupId, String? deviceId}) {
+    if (const {'configure_device', 'transport_configure', 'rotate_device_key'}.contains(type) &&
+        (deviceId == null || deviceId.isEmpty || payload['device_id'] != deviceId)) {
+      throw ArgumentError('设备配置必须使用与 payload 一致的单播目标');
+    }
     // Transport links are allocated in init(). A command issued before init()
     // (or after dispose released them) cannot possibly be delivered — fail with
     // a clean StateError like the other undeliverable paths below, rather than
@@ -1850,9 +1927,13 @@ class WallState extends ChangeNotifier {
           Commands.updateGroup(groupId: groupId, name: name, sync: sync));
 
   /// delete_group(§18.3)：删组,成员回落 [reassignTo]。
-  void deleteGroup({required String groupId, String reassignTo = 'default'}) =>
-      _send('delete_group',
-          Commands.deleteGroup(groupId: groupId, reassignTo: reassignTo));
+  Future<void> deleteGroup({required String groupId, String reassignTo = 'default'}) async {
+    if (isP2p) {
+      await _p2p.deleteGroup(groupId, reassignTo: reassignTo);
+    } else {
+      _send('delete_group', Commands.deleteGroup(groupId: groupId, reassignTo: reassignTo));
+    }
+  }
 
   /// Applies only low-risk fields. The player returns `config_patch_result` with
   /// per-field outcomes; transport and key changes use dedicated commands.
@@ -1875,7 +1956,7 @@ class WallState extends ChangeNotifier {
         if (volume != null) 'volume': volume,
         if (muted != null) 'muted': muted,
       },
-    ));
+    ), deviceId: deviceId);
     return requestId;
   }
 
@@ -1908,7 +1989,7 @@ class WallState extends ChangeNotifier {
       useWss: useWss,
       transportMode: transportMode,
       requestId: requestId,
-    ));
+    ), deviceId: deviceId);
     return requestId;
   }
 
@@ -1925,7 +2006,7 @@ class WallState extends ChangeNotifier {
         brokerHost: '',
         transportMode: 'p2p',
         requestId: requestId,
-      ));
+      ), deviceId: deviceId);
       final result =
           await completer.future.timeout(const Duration(seconds: 8));
       if (result['ok'] != true) {
@@ -2035,7 +2116,7 @@ class WallState extends ChangeNotifier {
         useWss: target.secure,
         requestId: requestId,
         rollbackTimeoutMs: 30000,
-      ));
+      ), deviceId: deviceId);
       final result =
           await completer.future.timeout(const Duration(seconds: 8));
       if (result['ok'] != true) {
@@ -2188,7 +2269,7 @@ class WallState extends ChangeNotifier {
     final requestId = 'key-${DateTime.now().millisecondsSinceEpoch}-${++_nextConfigRequest}';
     _send('rotate_device_key', Commands.rotateDeviceKey(
       deviceId: deviceId, psk: psk, requestId: requestId,
-    ));
+    ), deviceId: deviceId);
     return requestId;
   }
 
@@ -2212,6 +2293,8 @@ class WallState extends ChangeNotifier {
         type: 'app',
         name: apk.uri.pathSegments.last,
         uploadToken: mediaUploadToken,
+        mediaEndpoint: mediaEndpoint,
+        allowInsecureToken: allowInsecureMediaToken,
         onProgress: onProgress,
       );
       return (
@@ -2341,6 +2424,8 @@ class WallState extends ChangeNotifier {
           name: name,
           durationMs: durationMs,
           uploadToken: mediaUploadToken,
+          mediaEndpoint: mediaEndpoint,
+          allowInsecureToken: allowInsecureMediaToken,
           onProgress: onProgress,
         );
       } catch (e) {
@@ -2350,11 +2435,16 @@ class WallState extends ChangeNotifier {
     }
     // 模式 A:控制端临时 HTTP 服务。需要本机 LAN IP。
     final ip = await _localIp();
+    if (_disposed) throw StateError('控制端已关闭');
     if (ip == null || ip.isEmpty) {
       throw StateError('无法确定本机 LAN IP,模式 A 上传不可用');
     }
     if (!_localMedia.running) {
       await _localMedia.start(bindHost: ip);
+      if (_disposed) {
+        await _localMedia.stop();
+        throw StateError('控制端已关闭');
+      }
       _pushLog('本机媒体服务已启动($ip:${_localMedia.port})');
     }
     return MediaUpload.registerLocal(

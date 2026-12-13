@@ -89,6 +89,7 @@ class BrokerClient {
   );
 
   ConnState get state => _state;
+  bool get wantsConnection => _wantConnected && !_disposed;
 
   /// 开始连接(并允许之后自动重连)。
   void connect({required String host, required int port, bool secure = false}) {
@@ -139,9 +140,9 @@ class BrokerClient {
     }
     _channel = ch;
     _sub = ch.stream.listen(
-      _onData,
-      onError: (Object e) => _onError(e),
-      onDone: _onDone,
+      (data) { if (identical(_channel, ch)) _onData(data); },
+      onError: (Object e) { if (identical(_channel, ch)) _onError(e); },
+      onDone: () { if (identical(_channel, ch)) _onDone(); },
       cancelOnError: false,
     );
     ch.ready.then((_) {
@@ -167,16 +168,18 @@ class BrokerClient {
   /// §13/§17.3：据 welcome.payload 校正本端 auth_mode / key_mode（协调端为权威）。
   /// key_mode 字段缺失 → 按 `global` 处理（向后兼容）。
   void _applyWelcomeModes(Map<String, dynamic> payload) {
+    final mode = payload.containsKey('auth_mode')
+        ? AuthMode.parse(payload['auth_mode']) : codec.authMode;
+    final km = KeyMode.parse(payload['key_mode']);
+    final keyChanged = codec.keyMode != km;
+    // Commit the pair before callbacks can observe a half-negotiated policy.
+    codec.authMode = mode;
+    codec.keyMode = km;
     if (payload.containsKey('auth_mode')) {
-      final mode = AuthMode.parse(payload['auth_mode']);
-      codec.authMode = mode;
       onAuthMode?.call(mode);
       _log('auth_mode=${mode.wire}');
     }
-    // 缺省/缺失 → global（§17.3）。welcome 一旦到达即按其声明对齐。
-    final km = KeyMode.parse(payload['key_mode']);
-    if (codec.keyMode != km) {
-      codec.keyMode = km;
+    if (keyChanged) {
       onKeyMode?.call(km);
       _log('key_mode=${km.wire}');
     }
@@ -216,17 +219,25 @@ class BrokerClient {
       _log('JSON 解析失败: $e');
       return;
     }
-    // §13/§17.3 引导：welcome 是协调端对本端策略的权威声明。它本身由 broker 用其
-    // auth_mode/key_mode 签名，而本端引导期可能口径不同（如默认 global），导致先验签必失败。
-    // 因此对 welcome 先按其 payload 声明校正 authMode/keyMode，再用校正后的口径验签。
-    if (env.type == 'welcome') {
-      _applyWelcomeModes(env.payload);
+    // Candidate policy is local until signature, freshness and replay checks pass.
+    // Configured trust requires an authenticated welcome, even for a downgrade.
+    final welcome = env.type == 'welcome';
+    if (welcome && (env.from != 'broker' || env.to != codec.fromAddress)) {
+      _log('拒绝 welcome：身份/收件人不符');
+      return;
     }
-    final vr = codec.verify(env);
+    final candidateAuth = welcome && env.payload.containsKey('auth_mode')
+        ? AuthMode.parse(env.payload['auth_mode']) : codec.authMode;
+    final candidateKey = welcome ? KeyMode.parse(env.payload['key_mode']) : codec.keyMode;
+    final requireTrust = welcome &&
+        (codec.psk.isNotEmpty || codec.authMode == AuthMode.required);
+    final vr = codec.verify(env,
+        auth: requireTrust ? AuthMode.required : candidateAuth, key: candidateKey);
     if (vr != VerifyError.ok) {
       _log('入站验签失败(${env.type}): $vr');
       return;
     }
+    if (welcome) _applyWelcomeModes(env.payload);
     switch (env.type) {
       case 'welcome':
         if (env.payload.containsKey('topology')) {
