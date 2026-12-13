@@ -117,7 +117,7 @@ class CacheEntry:
 
 
 class Downloader:
-    """Two bounded workers, 64 pending contents, shared content publication."""
+    """Two workers, 64 runnable contents, overflow retained as plain metadata."""
 
     def __init__(self, cache_dir: Path, *,
                  on_change: Optional[Callable[[], None]] = None,
@@ -144,6 +144,7 @@ class Downloader:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._pending: List[Dict[str, Any]] = []
+        self._backlog: List[Dict[str, Any]] = []
         self._active: set[str] = set()
         self._condition = threading.Condition(self._lock)
         self._aliases: Dict[str, str] = {}
@@ -262,24 +263,21 @@ class Downloader:
         with self._lock:
             if self._stop.is_set() or item_id in self._active:
                 return
-            for queued in self._pending:
+            for queued in self._pending + self._backlog:
                 if queued['item_id'] == item_id:
                     if priority:
-                        self._pending.remove(queued)
-                        self._pending.insert(0, queued)
+                        self._promote_locked(item_id)
                     return
             for leader, entry in self._entries.items():
                 if (entry.path == target and leader != item_id and
-                        (leader in self._active or any(q['item_id'] == leader for q in self._pending))):
+                        (leader in self._active or any(q['item_id'] == leader
+                         for q in self._pending + self._backlog))):
                     self._aliases[item_id] = leader
                     self._entries[item_id] = CacheEntry(item_id=item_id, state=entry.state,
                                                        path=target, progress=entry.progress,
                                                        expected_size=item.get('size'))
                     if priority:
-                        for queued in self._pending[:]:
-                            if queued['item_id'] == leader:
-                                self._pending.remove(queued)
-                                self._pending.insert(0, queued)
+                        self._promote_locked(leader)
                     return
             # already on disk and matching → mark ready without re-download
             self._aliases.pop(item_id, None)
@@ -289,26 +287,42 @@ class Downloader:
             if target.exists() and self._quick_ok(target, item):
                 self._entries[item_id] = CacheEntry(
                     item_id=item_id, state="ready", progress=100, path=target)
-                self._notify()
-                return
-            self._entries[item_id] = CacheEntry(
-                item_id=item_id, state="pending", path=target,
-                expected_size=item.get('size'))
-            if len(self._pending) >= 64:
-                if not priority:
-                    self._entries[item_id].state = 'error'
-                    self._entries[item_id].error = 'queue-full'
+            else:
+                self._entries[item_id] = CacheEntry(
+                    item_id=item_id, state="pending", path=target,
+                    expected_size=item.get('size'))
+                # Execution capacity is not a playlist-size limit. Like Android,
+                # retain overflow as data and feed it as workers free queue slots.
+                if priority:
+                    if len(self._pending) >= 64:
+                        self._backlog.insert(0, self._pending.pop())
+                    self._pending.insert(0, dict(item))
+                elif len(self._pending) < 64:
+                    self._pending.append(dict(item))
+                else:
+                    self._backlog.append(dict(item))
+                if not self._threads:
+                    for n in range(2):
+                        t = threading.Thread(target=self._consume, name=f'dl-worker-{n}', daemon=True)
+                        self._threads[str(n)] = t
+                        t.start()
+                self._condition.notify_all()
+        # on_change may synchronously read cache_status; never invoke under lock.
+        self._notify()
+
+    def _promote_locked(self, item_id: str) -> None:
+        for queue in (self._pending, self._backlog):
+            for item in queue:
+                if item['item_id'] == item_id:
+                    queue.remove(item)
+                    if len(self._pending) >= 64:
+                        self._backlog.insert(0, self._pending.pop())
+                    self._pending.insert(0, item)
                     return
-                evicted = self._pending.pop()
-                self._entries[evicted['item_id']].state = 'error'
-                self._entries[evicted['item_id']].error = 'queue-full'
-            self._pending.insert(0 if priority else len(self._pending), dict(item))
-            if not self._threads:
-                for n in range(2):
-                    t = threading.Thread(target=self._consume, name=f'dl-worker-{n}', daemon=True)
-                    self._threads[str(n)] = t
-                    t.start()
-            self._condition.notify_all()
+
+    def _pump_backlog_locked(self) -> None:
+        while self._backlog and len(self._pending) < 64 and not self._stop.is_set():
+            self._pending.append(self._backlog.pop(0))
 
     def _consume(self) -> None:
         while not self._stop.is_set():
@@ -317,6 +331,7 @@ class Downloader:
                 if self._stop.is_set():
                     return
                 item = self._pending.pop(0)
+                self._pump_backlog_locked()
                 self._active.add(item['item_id'])
                 self._entries[item['item_id']].state = 'downloading'
             try:

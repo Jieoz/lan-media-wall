@@ -82,24 +82,90 @@ def test_win02_rejects_symlink_part(tmp_path, monkeypatch):
 
 
 def test_win03_bounded_workers_queue_and_priority(tmp_path, monkeypatch):
-    d=D.Downloader(tmp_path/'cache')
-    release=threading.Event(); started=[]
-    def worker(item):
-        started.append(item['item_id']); release.wait(2)
-    monkeypatch.setattr(d,'_worker',worker)
-    items=[dict(item_id=f'i{n}',url='http://unused.invalid') for n in range(100)]
+    """Bound execution, not playlist length: all 200 items must become ready."""
+    d = D.Downloader(tmp_path/'cache', max_retry_attempts=0)
+    release = threading.Event()
+    two_started = threading.Event()
+    guard = threading.Lock()
+    started = []
+    active = 0
+    peak = 0
+
+    class Response:
+        status_code = 200
+        headers = {'Content-Length': '4'}
+
+        def __init__(self, url):
+            self.item_id = url.rsplit('/', 1)[-1]
+
+        def __enter__(self):
+            nonlocal active, peak
+            with guard:
+                started.append(self.item_id)
+                active += 1
+                peak = max(peak, active)
+                if len(started) == 2:
+                    two_started.set()
+            return self
+
+        def __exit__(self, *args):
+            nonlocal active
+            with guard:
+                active -= 1
+
+        def iter_content(self, *args):
+            assert release.wait(3)
+            yield int(self.item_id[1:]).to_bytes(4, 'big')
+
+    monkeypatch.setattr(D.requests, 'get', lambda url, **kw: Response(url))
+    items = [dict(item_id=f'i{n}', name='x.bin', size=4,
+                  sha256=hashlib.sha256(n.to_bytes(4, 'big')).hexdigest(),
+                  url=f'http://unused.invalid/i{n}') for n in range(200)]
     try:
-        d.prefetch(items)
-        time.sleep(.03)
-        assert len(started)<=2
-        assert sum(e.state=='pending' for e in d._entries.values())<=64
+        d.prefetch(items[:2])
+        assert two_started.wait(1)
+        d.prefetch(items[2:])
+        assert len(started) == 2
+        assert len(d._pending) <= 64
+        assert len(d.cache_status()) == 200
+        assert not any(s.startswith('error:') for s in d.cache_status().values())
         d.prefetch([items[-1]], priority=True)
         release.set()
-        deadline=time.monotonic()+2
-        while len(started)<3 and time.monotonic()<deadline: time.sleep(.01)
-        assert started[2]=='i99'
+        deadline = time.monotonic() + 5
+        while (not all(d.is_ready(i['item_id']) for i in items)
+               and time.monotonic() < deadline):
+            time.sleep(.01)
+        assert started[2] == 'i199'
+        assert d.cache_status() == {i['item_id']: 'ready' for i in items}
+        assert len(started) == len(set(started)) == 200
+        assert peak == 2
+        assert all(d.ready_path(i['item_id']).read_bytes() == n.to_bytes(4, 'big')
+                   for n, i in enumerate(items))
     finally:
-        release.set(); d.stop()
+        release.set()
+        d.stop()
+        for thread in list(d._threads.values()):
+            thread.join(1)
+
+
+def test_win03_cached_prefetch_callback_can_read_cache_status(tmp_path):
+    item = dict(item_id='cached-callback', name='x.bin', size=4)
+    callback_status = []
+    done = threading.Event()
+    d = D.Downloader(tmp_path/'cache', on_change=lambda: callback_status.append(d.cache_status()))
+    d.local_path(item).write_bytes(b'DATA')
+
+    def prefetch():
+        d.prefetch([item])
+        done.set()
+
+    # Daemon only bounds the old deadlock in RED; no worker/network/OS service.
+    thread = threading.Thread(target=prefetch, daemon=True)
+    thread.start()
+    assert done.wait(.5), 'cached prefetch deadlocked in a cache_status callback'
+    thread.join(1)
+    assert callback_status == [{'cached-callback': 'ready'}]
+    d.stop()
 
 
 def test_win04_content_alias_single_flight(tmp_path, monkeypatch):
