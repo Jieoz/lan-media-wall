@@ -141,6 +141,9 @@ jobs:
       - name: Set up Android SDK
         if: steps.detect.outputs.present == 'true'
         uses: android-actions/setup-android@v3
+        with:
+          # v3 defaults to obsolete 'tools platform-tools'; tools was removed.
+          packages: 'platform-tools'
 
       - name: Make gradlew executable
         if: steps.detect.outputs.present == 'true'
