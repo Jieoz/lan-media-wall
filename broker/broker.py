@@ -200,7 +200,8 @@ class Hub:
         # invariant as cache operations, but keep an independent namespace so
         # unrelated request types cannot complete each other.
         self._runtime_req_origin: "OrderedDict[str, tuple]" = OrderedDict()
-        self._config_req_origin: "OrderedDict[str, tuple]" = OrderedDict()
+        # Legacy per-player keys must never collide with a wire request_id.
+        self._config_req_origin: "OrderedDict[str | tuple[str, str], tuple]" = OrderedDict()
         self.discovery: Optional[discovery_mod.Discovery] = None
         self.media: Optional[media_mod.MediaServer] = None
 
@@ -819,18 +820,17 @@ class Hub:
         target = self.players.get(device_id)
         request_id = str(p.get("request_id") or "")
         safe_patch = env['type'] == 'configure_device'
-        if target is not None:
-            # Entries in players are expected to be authenticated registrations;
-            # never fall back to a routing-table alias for correlation identity.
-            if not target.ident:
-                return
-
-            # Old controllers omitted request_id. Preserve that wire contract
-            # without broadcasting the result: serialize one legacy request per
-            # target Player under an internal correlation key. Authenticated
-            # Player identity still binds the matching terminal result.
-            target_identity = target.ident
-            correlation_key = request_id or f"legacy-device:{target_identity}"
+        target_identity = target.ident if target is not None else None
+        if target is not None and not target_identity:
+            return
+        if safe_patch and not request_id:
+            # Players do not acknowledge legacy safe patches. A reservation
+            # would block the next patch indefinitely.
+            self._apply_registry_fields(device_id, p)
+        elif target_identity:
+            # Legacy transport and key commands still return a terminal result.
+            # Serialize them per authenticated player, even when routed by alias.
+            correlation_key = request_id or ("legacy-device", target_identity)
             fingerprint = json.dumps(
                 {"type": env["type"], "payload": p}, sort_keys=True,
                 separators=(",", ":"), ensure_ascii=False)
@@ -844,9 +844,6 @@ class Hub:
             self._config_req_origin.move_to_end(correlation_key)
             while len(self._config_req_origin) > self._CONFIG_REQ_ORIGIN_MAX:
                 self._config_req_origin.popitem(last=False)
-        # Legacy no-ID safe patches may never produce a terminal result.
-        if safe_patch and not request_id:
-            self._apply_registry_fields(device_id, p)
         # Forward full payload to the player, preserving the original type so
         # transport_configure / rotate_device_key reach their dedicated player
         # handlers (registry side-effects above only apply to configure_device
@@ -864,17 +861,19 @@ class Hub:
             return
         payload = dict(env["payload"])
         request_id = str(payload.get("request_id") or "")
-        correlation_key = request_id or f"legacy-device:{conn.ident}"
+        correlation_key = request_id or ("legacy-device", conn.ident)
         origin = self._config_req_origin.get(correlation_key)
         if origin is None:
             return
         controller_id, expected_device, _fingerprint, fields, group_epoch = origin
         if conn.ident != expected_device:
             return
+        if self.players.get(conn.ident) is not conn:
+            return
         self._config_req_origin.pop(correlation_key)
         applied = payload.get('applied')
         if (request_id and fields and not payload.get('conflict') and
-                self.players.get(conn.ident) is conn and isinstance(applied, dict)):
+                isinstance(applied, dict)):
             # Both players report per-field changes, even on partial rejection.
             # A later explicit assignment wins over an outstanding patch.
             confirmed = {k: applied[k] for k, value in fields.items()

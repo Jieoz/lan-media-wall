@@ -517,6 +517,29 @@ async def test_B09_older_applied_result_cannot_revert_newer_revision(hub):
     assert len(messages(ctl, 'config_patch_result')) == 2
 
 @pytest.mark.asyncio
+async def test_B09_replaced_socket_cannot_consume_config_result(hub):
+    old = await peer(hub, 'player', 'a')
+    ctl = await peer(hub, 'controller', 'c')
+    current = await peer(hub, 'player', 'a')
+    await frame(hub, ctl, 'configure_device', dict(
+        request_id='move', device_id='a', group_id='other'))
+    assert messages(current, 'configure_device')
+    assert not messages(old, 'configure_device')
+
+    await frame(hub, old, 'config_patch_result', dict(
+        request_id='move', ok=False, conflict=True, applied={}))
+    assert not messages(ctl, 'config_patch_result')
+    assert 'move' in hub._config_req_origin
+    assert hub.reg.get('a').group_id == 'g'
+
+    await frame(hub, current, 'config_patch_result', dict(
+        request_id='move', ok=True, revision=2, applied={'group_id': 'other'}))
+    assert [msg['payload']['ok'] for msg in messages(ctl, 'config_patch_result')] == [True]
+    assert 'move' not in hub._config_req_origin
+    saved = registry.Registry(hub.reg.state_path).get('a')
+    assert saved is not None and saved.group_id == 'other'
+
+@pytest.mark.asyncio
 async def test_B09_legacy_no_id_keeps_registry_update(hub):
     a = await peer(hub, 'player', 'a')
     ctl = await peer(hub, 'controller', 'c')
@@ -524,6 +547,43 @@ async def test_B09_legacy_no_id_keeps_registry_update(hub):
     assert messages(a, 'configure_device')[0]['payload'] == dict(device_id='a', group_id='other')
     saved = registry.Registry(hub.reg.state_path).get('a')
     assert saved is not None and saved.group_id == 'other'
+
+@pytest.mark.asyncio
+async def test_B09_legacy_safe_patches_do_not_wait_for_a_result(hub):
+    a = await peer(hub, 'player', 'a')
+    ctl = await peer(hub, 'controller', 'c')
+    patches = [dict(device_id='a', device_name='First', group_id='one', volume=40),
+               dict(device_id='a', device_name='Second', group_id='two', muted=False)]
+    for patch in patches:
+        await frame(hub, ctl, 'configure_device', patch)
+
+    assert [msg['payload'] for msg in messages(a, 'configure_device')] == patches
+    saved = registry.Registry(hub.reg.state_path).get('a')
+    assert saved is not None
+    assert (saved.device_name, saved.group_id) == ('Second', 'two')
+    assert not hub._config_req_origin
+    await frame(hub, a, 'config_patch_result', dict(device_id='a', ok=True))
+    assert not messages(ctl, 'config_patch_result')
+
+@pytest.mark.asyncio
+async def test_B09_no_id_result_cannot_complete_modern_request(hub):
+    a = await peer(hub, 'player', 'a')
+    ctl = await peer(hub, 'controller', 'c')
+    legacy = await peer(hub, 'controller', 'old')
+    # Request IDs are opaque strings, including the old internal lookup key.
+    request_id = 'legacy-device:a'
+    await frame(hub, ctl, 'configure_device', dict(
+        device_id='a', request_id=request_id, group_id='unconfirmed'))
+    await frame(hub, legacy, 'configure_device', dict(device_id='a', group_id='legacy'))
+    await frame(hub, a, 'config_patch_result', dict(ok=True, applied={'group_id': 'legacy'}))
+    assert not messages(ctl, 'config_patch_result')
+    assert not messages(legacy, 'config_patch_result')
+
+    await frame(hub, a, 'config_patch_result', dict(
+        request_id=request_id, ok=False, conflict=True, applied={'group_id': 'unconfirmed'}))
+    assert [msg['payload']['request_id'] for msg in messages(ctl, 'config_patch_result')] == [request_id]
+    assert not messages(legacy, 'config_patch_result')
+    assert hub.reg.get('a').group_id == 'legacy'
 
 @pytest.mark.asyncio
 async def test_B09_applied_group_change_retires_old_ready(hub):
