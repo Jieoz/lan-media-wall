@@ -180,17 +180,24 @@ class P2pCoordinator {
   void setPeers(Iterable<P2pPeer> peers) {
     if (_disposed) return;
     final nextByEndpoint = {for (final p in peers) _endpoint(p): p};
-    var removed = false;
+    final removed = <String>{};
     // 断开端点不再出现的对端(用当前实际 key 断,兼容已重绑定的连接)。
     for (final key in _links.keys.toList()) {
       final peer = _peers[key];
       final ep = peer == null ? null : _endpoint(peer);
       if (ep == null || !nextByEndpoint.containsKey(ep)) {
-        _disconnect(key);
-        removed = true;
+        removed.add(key);
       }
     }
-    if (removed) _emitWall();
+    if (removed.isNotEmpty) {
+      // Prune the whole batch before any single removal can release a
+      // barrier to another link that is also being torn down.
+      cancelSyncForTargets(removed);
+      for (final key in removed) {
+        _disconnect(key);
+      }
+      _emitWall();
+    }
     // 端点不再出现、但仍挂着待重连的对端（断线后正退避重拨中，已不在 _links）：
     // 一并清掉，避免对「发现列表已移除的设备」孤儿式无限重连。
     for (final key in _peers.keys.toList()) {
@@ -358,6 +365,7 @@ class P2pCoordinator {
     // 去重:真实 id 已有另一条连接(重复拨号/重连窗口) → 关掉旧的,新连接接管该 id。
     if (_links.containsKey(to)) {
       _log('身份归一去重: $to 已有连接,关闭旧连接保留新连接($from)');
+      cancelSyncForTargets({to});
       _subs.remove(to)?.cancel();
       final replaced = _links.remove(to);
       _upgraded.remove(replaced);
@@ -528,6 +536,10 @@ class P2pCoordinator {
     }
     final realId = _realIdOf(env);
     final peer = _peers[arrivalKey];
+    // A READY belongs to the verified socket that received prepare. It
+    // cannot identify a placeholder or take over a different live link.
+    if (env.type == 'ready' && (!_verified.contains(link) ||
+        env.from != 'player:$arrivalKey' || realId != arrivalKey)) return;
     if (realId != null && env.from != 'player:$realId') {
       _log('丢弃发送者与设备身份不符的应用帧($arrivalKey)');
       return;
@@ -563,7 +575,7 @@ class P2pCoordinator {
         final snap = (env.payload['snapshot'] as Map?)?.cast<String, dynamic>();
         if (snap != null) {
           for (final d in WallSnapshot.fromMap(snap).devices) {
-            if (d.deviceId == deviceId) aggregator.mergeStatus(d, seenAt: _now());
+            if (d.deviceId == deviceId) _mergeStatus(d);
           }
           _emitWall();
         }
@@ -571,8 +583,7 @@ class P2pCoordinator {
       case 'status':
         // A direct status is itself a live observation for older players that
         // omit online. An explicit false must still exclude a group recipient.
-        aggregator.mergeStatus(DeviceStatus.fromMap({'online': true, ...env.payload}),
-            seenAt: _now());
+        _mergeStatus(DeviceStatus.fromMap({'online': true, ...env.payload}));
         _confirmGroupDeletion(deviceId, env.payload['group_id'], link);
         _emitWall();
         break;
@@ -580,15 +591,7 @@ class P2pCoordinator {
         _answerTimeSync(deviceId, env);
         break;
       case 'ready':
-        handshake.onReady(
-          deviceId: _asStr(env.payload['device_id'], deviceId),
-          prepareId: env.payload['prepare_id'] as String?,
-          groupId: env.payload['group_id'] as String?,
-          playlistId: env.payload['playlist_id'] as String?,
-          ready: env.payload['ready'] is bool
-              ? env.payload['ready'] as bool
-              : true,
-        );
+        _acceptReady(deviceId, env.payload);
         break;
       case 'thumb_meta':
         // §6.4：缩略图元信息，紧跟一个二进制帧。交给该连接的配对状态机暂存，
@@ -658,6 +661,33 @@ class P2pCoordinator {
     _sendTo(deviceId, 'time_sync_ack', to: 'player:$deviceId', payload: payload);
   }
 
+  void _mergeStatus(DeviceStatus status) {
+    aggregator.mergeStatus(status, seenAt: _now());
+    handshake.cancelForTargets({status.deviceId}, keepGroup:
+        status.online && status.runtimeMode == RuntimeMode.visual ? status.groupId : null);
+  }
+
+  void _acceptReady(String deviceId, Map<String, dynamic> payload) {
+    // Both players echo prepare_id. A sync_session_id echo is equivalent,
+    // but no supplied field may contradict this particular generation.
+    final id = payload['prepare_id'] ?? payload['sync_session_id'];
+    if (id is! String || id.isEmpty) return;
+    final session = handshake.session(id);
+    if (session == null || !session.targets.contains(deviceId)) return;
+    final expected = {
+      'prepare_id': id,
+      'sync_session_id': id,
+      'playlist_id': session.playlistId,
+      'group_id': session.groupId,
+      'push_id': session.pushId,
+    };
+    for (final field in expected.entries) {
+      if (payload.containsKey(field.key) && payload[field.key] != field.value) return;
+    }
+    handshake.onReady(deviceId: deviceId, prepareId: id,
+        ready: !payload.containsKey('ready') || payload['ready'] == true);
+  }
+
   void _onPlayAtReady(Set<String> targets, Map<String, dynamic> payload) {
     for (final id in targets) {
       _sendTo(id, 'play_at', to: 'player:$id', payload: payload);
@@ -666,10 +696,17 @@ class P2pCoordinator {
 
   // ---- 出站（客户端侧扇出，§14.3 路由）----
 
-  Set<String> resolveTargets(String to) {
+  Set<String> resolveTargets(String to, {bool visualOnly = false}) {
     final devices = aggregator.snapshot(serverTime: clock.serverTime()).devices;
+    final connected = connectedIds;
+    // GroupExpander resolves player:<id> directly from connected, so apply
+    // the visual filter there as well as to group enumeration.
+    if (visualOnly) {
+      connected.retainAll(devices.where((d) => d.online &&
+          d.runtimeMode == RuntimeMode.visual).map((d) => d.deviceId));
+    }
     return GroupExpander.expand(to, devices: devices.where((d) => d.online),
-        connected: connectedIds).toSet();
+        connected: connected).toSet();
   }
 
   /// 把一条命令按 `to` 地址在客户端侧扇出（group→逐成员；player→单条；all→全体）。
@@ -698,8 +735,10 @@ class P2pCoordinator {
         if (_sendTo(id, type, to: 'player:$id', payload: payload)) delivered.add(id);
       }
     } finally {
-      // A later write failure must not re-arm a player already stopped.
-      if (type == 'stop') cancelSyncForTargets(delivered);
+      // A later write failure must not re-arm a player already stopped or replaced.
+      if (type == 'stop' || (type == 'playlist' && payload['mode'] != 'append')) {
+        cancelSyncForTargets(delivered);
+      }
     }
     // 扇出结果汇总:delivered 是「写入活连接」的目标数,不是设备执行 ACK。若
     // delivered<targets,说明部分目标连接已断 —— 和「推送成功但黑屏」是两回事,日志里区分开。
@@ -811,13 +850,13 @@ class P2pCoordinator {
 
   /// 一台直连的定向发送（已连接才发）。
   bool _sendTo(String deviceId, String type,
-      {required String to, Map<String, dynamic> payload = const {}}) {
+      {required String to, Map<String, dynamic> payload = const {}, String? msgId}) {
     final link = _links[deviceId];
     if (link == null) {
       _log('sendTo($deviceId,$type) 丢弃：未连接');
       return false;
     }
-    final env = codec.build(type: type, to: to, payload: payload);
+    final env = codec.build(type: type, to: to, payload: payload, msgId: msgId);
     // 诊断:成功写入活连接时记一条,带 msgId + payload 摘要。过去只在「未连接/无目标」
     // 失败分支记日志,推送成功但播放黑屏时控制端日志一片空白 —— 无法比对「控制端以为
     // 发了什么」vs「播放端实际收到/播了什么」。这里把出站内容落到可复制的 logLines。
@@ -868,7 +907,8 @@ class P2pCoordinator {
         aggregator.snapshot(serverTime: clock.serverTime()).devices;
     // §9.4b 单台推送:targets 锁到这一台(仍要求它已直连),不走 group 展开,
     // 单设备目标只允许精确命中这一台，无法命中时返回零投递。
-    final targets = resolveTargets(deviceId == null ? 'group:$groupId' : 'player:$deviceId');
+    final targets = resolveTargets(deviceId == null ? 'group:$groupId' : 'player:$deviceId',
+        visualOnly: true);
     // §诊断:targets 为空是"点了推送盒子没反应"的头号原因。把决定 targets 的三个
     // 值原样打出来,一眼看出到底是 groupId 对不上、还是 connected 不含它。
     _log('startSync gid="$groupId" '
@@ -900,7 +940,7 @@ class P2pCoordinator {
       barrierTimeoutMs: prefetchBarrier ? barrierTimeoutMs : null,
     );
     for (final id in targets) {
-      _sendTo(id, 'prepare', to: 'player:$id', payload: payload);
+      _sendTo(id, 'prepare', to: 'player:$id', payload: payload, msgId: prepareId);
     }
     _log('p2p prepare $prepareId → ${targets.length} 台');
     return prepareId;

@@ -48,13 +48,13 @@ class HandshakeSession {
   bool get complete => _ready.containsAll(_targets) && _targets.isNotEmpty;
 
   /// 记录一条 `ready`。返回是否“因此刚好收齐”（用于触发 play_at）。
-  /// 仅接受属于本会话目标、且 prepareId 匹配（缺失则放行，§9.1 向后兼容）的 ready。
+  /// 已绑定推送代次时必须精确命中本次 prepare。无 pushId 的旧会话仍支持 §9.1。
   bool onReady({
     required String deviceId,
     String? prepareId,
     bool ready = true,
   }) {
-    if (prepareId != null && prepareId.isNotEmpty && prepareId != this.prepareId) {
+    if ((prepareId != null || pushId.isNotEmpty) && prepareId != this.prepareId) {
       return false;
     }
     if (!_targets.contains(deviceId)) return false;
@@ -139,6 +139,9 @@ class HandshakeOrchestrator {
     int bufferMs = 2000,
     int readyTimeoutMs = 2000,
   }) {
+    // A player can prime only one timeline. Retire its previous vote and
+    // release ready siblings before registering the replacement session.
+    cancelForTargets(targets);
     final s = HandshakeSession(
       prepareId: prepareId,
       groupId: groupId,
@@ -165,8 +168,8 @@ class HandshakeOrchestrator {
     String? playlistId,
     bool ready = true,
   }) {
-    // 优先按 prepareId 精确匹配；缺失时按 group+playlist 回退（§9.1 向后兼容）。
-    final s = _match(prepareId: prepareId, groupId: groupId, playlistId: playlistId);
+    final s = _match(deviceId: deviceId, prepareId: prepareId,
+        groupId: groupId, playlistId: playlistId);
     if (s == null) {
       _log('ready 未匹配任何在途会话（device=$deviceId, prepare_id=${prepareId ?? ''}, ready=$ready）');
       return;
@@ -184,21 +187,21 @@ class HandshakeOrchestrator {
   }
 
   HandshakeSession? _match({
+    required String deviceId,
     String? prepareId,
     String? groupId,
     String? playlistId,
   }) {
-    if (prepareId != null && prepareId.isNotEmpty) {
+    if (prepareId != null) {
       final direct = _sessions[prepareId];
-      if (direct != null) return direct;
+      if (direct == null || (groupId != null && groupId != direct.groupId) ||
+          (playlistId != null && playlistId != direct.playlistId)) return null;
+      return direct;
     }
-    if (groupId != null) {
-      for (final s in _sessions.values) {
-        if (s.groupId == groupId &&
-            (playlistId == null || s.playlistId == playlistId)) {
-          return s;
-        }
-      }
+    // Legacy callers only. The P2P wire boundary requires an explicit ID.
+    for (final s in _sessions.values) {
+      if (s.pushId.isEmpty && s._targets.contains(deviceId) &&
+          s.groupId == groupId && s.playlistId == playlistId) return s;
     }
     return null;
   }
@@ -226,10 +229,17 @@ class HandshakeOrchestrator {
     _sessions.remove(prepareId);
   }
 
-  void cancelForTargets(Set<String> targets) {
+  void cancelForTargets(Set<String> targets, {String? keepGroup}) {
+    if (targets.isEmpty) return;
     for (final session in _sessions.values.toList()) {
+      if (keepGroup != null &&
+          session.groupId.trim().toLowerCase() == keepGroup.trim().toLowerCase()) continue;
       session._removeTargets(targets);
-      if (session._targets.isEmpty) cancel(session.prepareId);
+      if (session._targets.isEmpty) {
+        cancel(session.prepareId);
+      } else if (session.complete) {
+        _fire(session.prepareId, timedOut: false);
+      }
     }
   }
 

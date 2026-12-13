@@ -1753,6 +1753,70 @@ class WallState extends ChangeNotifier {
     return completer.future;
   }
 
+  /// Called after the operator confirms. The loaded draft may predate a
+  /// regroup, and a restarted controller has no local replace job to reuse.
+  void pushToDevice({
+    required String deviceId,
+    required String mode,
+    required LoopMode loopMode,
+    required List<MediaItem> items,
+    required bool playAfterCache,
+    String? draftPlaylistId,
+  }) {
+    final device = deviceById(deviceId);
+    final refused = mode == 'append' ? '未追加' : '未替换';
+    if (device == null || !device.online) {
+      throw StateError('$refused：设备已离线，请重新连接');
+    }
+    final groupId = device.groupId;
+    if (groupId.trim().isEmpty) throw StateError('$refused：设备未上报当前分组');
+    if (playAfterCache && device.runtimeMode != RuntimeMode.visual) {
+      throw StateError('$refused：请先将设备切换到视觉模式');
+    }
+    if (items.isEmpty || (mode != 'append' && mode != 'replace')) {
+      throw ArgumentError('$refused：推送内容或操作无效');
+    }
+
+    // Both players merge append into their existing identity. Validate the
+    // entire snapshot before the first write, then carry that exact pair
+    // through the barrier without inventing a new replace/progress job.
+    if (mode == 'append' && playAfterCache) {
+      final active = device.activePlaylist;
+      final playlistId = device.playlistId;
+      final pushId = device.pushId;
+      if (playlistId == null || playlistId.trim().isEmpty ||
+          (device.playlistCount != null && device.playlistCount! <= 0) ||
+          (active != null && (active.playlistId != playlistId || active.items.isEmpty))) {
+        throw StateError('未追加：设备当前播放列表缺失或不一致，请刷新后重试');
+      }
+      final localPush = _jobPushId[deviceId];
+      final activePush = active?.pushId;
+      if (pushId == null || pushId.trim().isEmpty ||
+          (activePush != null && activePush != pushId) ||
+          (localPush != null && localPush != pushId)) {
+        throw StateError('未追加：设备当前 push_id 缺失或不一致，请等待设备确认后重试');
+      }
+      if (_onlineTargets(groupId, deviceId: deviceId, visualOnly: true).isEmpty) {
+        throw StateError('未追加：设备已离线，请重新连接');
+      }
+      _send('playlist', Commands.playlist(playlistId: playlistId, groupId: groupId,
+          sync: false, loopMode: loopMode, items: items, mode: mode, pushId: pushId),
+          deviceId: deviceId);
+      cachePrefetch(items, deviceId: deviceId);
+      _sendBarrier(playlistId: playlistId, groupId: groupId,
+          deviceId: deviceId, pushId: pushId);
+      return;
+    }
+
+    final playlistId = draftPlaylistId ?? 'pl-$deviceId-${uuid4().substring(0, 6)}';
+    sendPlaylist(playlistId: playlistId, groupId: groupId, sync: false,
+        loopMode: loopMode, items: items, mode: mode, deviceId: deviceId);
+    cachePrefetch(items, deviceId: deviceId);
+    if (playAfterCache) {
+      prepareWithBarrier(playlistId: playlistId, groupId: groupId, deviceId: deviceId);
+    }
+  }
+
   /// 下发 playlist(§6.3)。[deviceId] 非空 → 单播给这一台(§9.4b 单台推送);
   /// player 侧 hPlaylist 不做 targetsMe 过滤,靠信封 `to: player:<id>` 精确投递。
   void sendPlaylist({
@@ -1793,9 +1857,7 @@ class WallState extends ChangeNotifier {
     // P2P commits only exact successful recipients. Broker acceptance has no
     // per-device result, so it uses the addressed target set.
     final committed = deliveredTargets ?? affected;
-    if (mode == 'replace' && isP2p) {
-      _p2p.cancelSyncForTargets(committed);
-    }
+
     if (mode == 'replace' && items.isNotEmpty) {
       _beginPushJob(
         committed,
@@ -1809,15 +1871,16 @@ class WallState extends ChangeNotifier {
     }
   }
 
-  Set<String> _onlineTargets(String groupId, {String? deviceId}) {
+  Set<String> _onlineTargets(String groupId, {String? deviceId, bool visualOnly = false}) {
     final to = _to(groupId: groupId, deviceId: deviceId);
     if (!_linksReady) throw StateError('链路未就绪');
     if (deviceId != null && deviceById(deviceId)?.online != true) return const {};
-    if (isP2p) return _p2p.resolveTargets(to);
-    if (deviceId != null) return {deviceId};
+    if (isP2p) return _p2p.resolveTargets(to, visualOnly: visualOnly);
     return {
       for (final d in _wall.devices)
-        if (d.online && d.deviceId.isNotEmpty && d.groupId == groupId) d.deviceId,
+        if (d.online && d.deviceId.isNotEmpty &&
+            (!visualOnly || d.runtimeMode == RuntimeMode.visual) &&
+            (deviceId != null ? d.deviceId == deviceId : d.groupId == groupId)) d.deviceId,
     };
   }
 
@@ -1841,7 +1904,7 @@ class WallState extends ChangeNotifier {
     int startIndex = 0,
     int seekMs = 0,
   }) {
-    final targets = _onlineTargets(groupId);
+    final targets = _onlineTargets(groupId, visualOnly: true);
     final pushId = _pushIdForDeviceIds(targets);
     if (pushId == null) throw StateError('当前播放任务缺少唯一 push_id');
     if (isP2p) {
@@ -2507,9 +2570,21 @@ class WallState extends ChangeNotifier {
     int seekMs = 0,
     String? deviceId,
   }) {
-    final targetIds = _onlineTargets(groupId, deviceId: deviceId);
+    final targetIds = _onlineTargets(groupId, deviceId: deviceId, visualOnly: true);
     final pushId = _pushIdForDeviceIds(targetIds);
     if (pushId == null) throw StateError('当前播放任务缺少唯一 push_id');
+    _sendBarrier(playlistId: playlistId, groupId: groupId, startIndex: startIndex,
+        seekMs: seekMs, deviceId: deviceId, pushId: pushId);
+  }
+
+  void _sendBarrier({
+    required String playlistId,
+    required String groupId,
+    required String pushId,
+    int startIndex = 0,
+    int seekMs = 0,
+    String? deviceId,
+  }) {
     if (isP2p) {
       // p2p 下由协调端本地编排;用长栅栏超时(120s)等各台缓存+校验完成再回 ready(§21.3)。
       _p2p.startSync(
