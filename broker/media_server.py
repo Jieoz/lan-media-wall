@@ -33,6 +33,7 @@ import hashlib
 import logging
 import os
 import re
+import tempfile
 from typing import Optional, Tuple
 
 log = logging.getLogger("broker.media")
@@ -191,11 +192,13 @@ class MediaServer:
             await self._send_simple(writer, 200, "OK (exists)")
             return
 
-        tmp = abs_path + ".part"
+        # Follow Registry's same-directory mkstemp + atomic replace pattern.
+        # Never share a writable inode between concurrent requests.
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(abs_path), suffix=".part")
         hasher = hashlib.sha256()
         remaining = length
         try:
-            with open(tmp, "wb") as fh:
+            with os.fdopen(fd, "wb") as fh:
                 while remaining > 0:
                     chunk = await reader.read(min(65536, remaining))
                     if not chunk:
@@ -217,15 +220,21 @@ class MediaServer:
             self._unlink(tmp)
             await self._send_simple(writer, 400, "sha256 mismatch")
             return
-        os.replace(tmp, abs_path)
+        try:
+            os.replace(tmp, abs_path)
+        finally:
+            self._unlink(tmp)
         log.info("media stored %s (%d bytes)", os.path.basename(abs_path), length)
         await self._send_simple(writer, 201, "Created")
 
     def _verify_existing(self, abs_path: str, sha: str) -> bool:
-        """Cheap trust: an on-disk file named by its hash is assumed valid.
-        (Full re-hash on every idempotent PUT would be wasteful for big video.)"""
+        """Do not treat a legacy/corrupted file as a successful instant upload."""
         try:
-            return os.path.getsize(abs_path) > 0
+            hasher = hashlib.sha256()
+            with open(abs_path, "rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    hasher.update(chunk)
+            return hasher.hexdigest() == sha
         except OSError:
             return False
 

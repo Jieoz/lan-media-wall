@@ -44,6 +44,7 @@ class SyncSession:
     timeout_ms: int = DEFAULT_READY_TIMEOUT_MS
     ready: Set[str] = field(default_factory=set)
     done: bool = False
+    legacy_blocked: Set[str] = field(default_factory=set)
 
     def mark_ready(self, device_id: str) -> None:
         if device_id in self.expected:
@@ -75,12 +76,22 @@ class SyncManager:
         # Index group_id -> active session_id for routing ready frames that
         # only carry playlist_id/device_id.
         self._by_group: Dict[str, str] = {}
+        # Bounded history: once full, require generation IDs rather than forget
+        # an old fingerprint and accidentally accept its delayed legacy ready.
+        self._legacy_seen = set()
 
     def start(self, session_id: str, group_id: str, playlist_id: str,
               expected: Set[str], *, push_id: str = "", start_index: int = 0, seek_ms: int = 0,
               now_ms: Optional[int] = None,
               timeout_ms: Optional[int] = None) -> SyncSession:
         now_ms = now_ms if now_ms is not None else server_now_ms()
+        # A device may prepare only one timeline at a time. Preserve disjoint
+        # group/unicast members; cancel superseded members and their timers.
+        for old in list(self._sessions.values()):
+            old.expected.difference_update(expected)
+            old.ready.intersection_update(old.expected)
+            if not old.expected:
+                self.complete(old, now_ms=now_ms)
         session = SyncSession(
             session_id=session_id,
             group_id=group_id,
@@ -94,14 +105,20 @@ class SyncManager:
             # have time to finish caching before we start whoever is ready.
             timeout_ms=timeout_ms if timeout_ms is not None else self.timeout_ms,
         )
+        for device in expected:
+            fingerprint = (device, group_id, playlist_id, push_id)
+            if fingerprint in self._legacy_seen or len(self._legacy_seen) >= 512:
+                session.legacy_blocked.add(device)
+            else:
+                self._legacy_seen.add(fingerprint)
         self._sessions[session_id] = session
         self._by_group[group_id] = session_id
         return session
 
     def cancel_group(self, group_id: str) -> None:
-        sid = self._by_group.pop(group_id, None)
-        if sid is not None:
-            self._sessions.pop(sid, None)
+        for session in list(self._sessions.values()):
+            if session.group_id == group_id:
+                self.complete(session)
 
     def find_for_group(self, group_id: str) -> Optional[SyncSession]:
         sid = self._by_group.get(group_id)
@@ -112,9 +129,29 @@ class SyncManager:
     def get(self, session_id: str) -> Optional[SyncSession]:
         return self._sessions.get(session_id)
 
-    def on_ready(self, group_id: str, device_id: str) -> Optional[SyncSession]:
+    def on_ready(self, group_id: str, device_id: str, *,
+                 payload: Optional[dict] = None) -> Optional[SyncSession]:
         """Record a ready and return the session if it just completed."""
-        session = self.find_for_group(group_id)
+        if payload is None:  # Internal state-machine API compatibility.
+            session = self.find_for_group(group_id)
+        else:
+            ids = [payload[k] for k in ("prepare_id", "sync_session_id") if payload.get(k)]
+            if ids:
+                if any(sid != ids[0] for sid in ids):
+                    return None
+                session = self.get(ids[0])
+            else:
+                candidates = [s for s in self._sessions.values()
+                              if s.group_id == group_id and device_id in s.expected
+                              and device_id not in s.legacy_blocked
+                              and payload.get("playlist_id") == s.playlist_id
+                              and (not s.push_id or payload.get("push_id") == s.push_id)]
+                session = candidates[0] if len(candidates) == 1 else None
+            if session is not None and (
+                    session.group_id != group_id or device_id not in session.expected
+                    or payload.get("playlist_id") != session.playlist_id
+                    or ("push_id" in payload and payload["push_id"] != session.push_id)):
+                return None
         if session is None or session.done:
             return None
         session.mark_ready(device_id)

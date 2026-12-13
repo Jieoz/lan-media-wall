@@ -27,6 +27,7 @@ import pairing
 import registry as registry_mod
 import router
 import sync as sync_mod
+import validation
 
 try:
     import yaml
@@ -333,6 +334,8 @@ class Hub:
             return
         if not envelope.check_ts(env["ts"], first=conn.first_msg):
             return
+        if conn.addr is not None and env["from"] != conn.addr:
+            return
         if conn.dedup.seen(env["msg_id"]):
             return
         conn.first_msg = False
@@ -431,8 +434,18 @@ class Hub:
             await handler(conn, env)
 
     async def _on_hello(self, conn: ClientConn, env: dict) -> None:
+        # A connection has exactly one registration for its entire lifetime.
+        if conn.role is not None:
+            return
         p = env["payload"]
+        if not validation.metadata(p):
+            return
         role = p.get("role")
+        ident = p.get("device_id" if role == "player" else "controller_id")
+        if role not in ("player", "controller") or not validation.text(ident, empty=False):
+            return
+        if env.get("from") != f"{role}:{ident}":
+            return
         if role == "player":
             device_id = p.get("device_id")
             if not device_id:
@@ -492,7 +505,7 @@ class Hub:
         if conn.role != "player":
             return
         p = env["payload"]
-        device_id = p.get("device_id") or conn.ident
+        device_id = conn.ident
         if not device_id:
             return
         dev = self.reg.get(device_id)
@@ -523,18 +536,24 @@ class Hub:
         p = env["payload"]
         group_id = p.get("group_id")
         playlist_id = p.get("playlist_id")
-        if not group_id:
+        to = self._player_address(env)
+        if not group_id or to is None:
             return
         # §9.4b 单台推送起播：prepare 带 device_id 时，只把这一台纳入 ready 会话、
         # 只给它发 play_at（不牵动整组）。ready 帧靠 dev.group_id 回落到本会话，
         # play_at 只发 sorted(session.ready)=[这一台]。仍复用同一套栅栏/超时机制。
-        target_device = p.get("device_id")
+        kind, ident = router.parse_addr(to)
+        if kind == "group" and ident != group_id:
+            return
+        target_device = ident if kind == "player" else p.get("device_id")
         if target_device:
             dev = self.reg.get(target_device)
             online = self.players.get(target_device) is not None
             members = {target_device} if (dev is not None and online) else set()
         else:
-            members = set(self.reg.members(group_id, online_only=True))
+            members = set(self.reg.members(group_id, online_only=True)) & set(self.players)
+        if not members:
+            return
         # group sync mode: default true unless explicitly false in meta.
         meta = next((g for g in self.reg.groups_snapshot()
                      if g["group_id"] == group_id), None)
@@ -544,7 +563,7 @@ class Hub:
         seek_ms = p.get("seek_ms", 0)
         push_id = p.get("push_id", "")
 
-        if not sync_flag or not members:
+        if not sync_flag:
             # sync=false -> play immediately on each member, no handshake.
             await self._emit_play_at(group_id, playlist_id, start_index,
                                      seek_ms, clock.server_time_ms(),
@@ -591,7 +610,7 @@ class Hub:
             return
         if not p.get("ready", True):
             return
-        session = self.sync.on_ready(group_id, device_id)
+        session = self.sync.on_ready(group_id, device_id, payload=p)
         if session is not None:
             play_at = self.sync.complete(session)
             await self._emit_play_at(session.group_id, session.playlist_id,
@@ -613,7 +632,7 @@ class Hub:
         }
         if sync_session_id:
             payload["sync_session_id"] = sync_session_id
-        # Address whoever is ready; for an empty/all case use the group.
+        # Empty means zero delivery, never an implicit whole-group start.
         if targets:
             for device_id in targets:
                 conn = self.players.get(device_id)
@@ -624,18 +643,13 @@ class Hub:
                     await conn.send_env(env)
                 except Exception:
                     pass
-        else:
-            env = self.make_env("play_at", payload, f"group:{group_id}")
-            await self.fanout_players(f"group:{group_id}", env)
+
 
     async def check_sync_timeouts(self) -> None:
         """Called periodically: fire play_at for sessions past their 2s
         deadline using whoever is ready (§9.2).
 
-        Zero-ready is a hard no-op. `_emit_play_at` treats an empty target list
-        as "address the whole group", so calling it with ready=[] would fan
-        play_at to every online member of a session nobody prepared — the
-        mid-group-push failure mode (some boxes start, others look stuck).
+        Zero-ready is a hard no-op, including sessions nobody prepared.
         """
         for session in self.sync.expired_sessions():
             ready = session.ready_members()
@@ -648,11 +662,31 @@ class Hub:
                                      play_at, ready, session.push_id,
                                      sync_session_id=session.session_id)
 
+    def _player_address(self, env: dict) -> Optional[str]:
+        """Only the legacy broker entry may derive a bounded payload target."""
+        to = env.get("to")
+        kind, ident = router.parse_addr(to or "")
+        if kind == "all" or (kind in ("player", "group") and ident):
+            return to
+        if to not in (None, "", "broker"):
+            return None
+        p = env["payload"]
+        for field, prefix in (("device_id", "player"), ("group_id", "group")):
+            value = p.get(field)
+            if field in p and value is not None and not value:
+                return None
+            if isinstance(value, str) and value:
+                return f"{prefix}:{value}"
+        return None
+
     # ---- media / routing -------------------------------------------------
     async def _on_playlist(self, conn: ClientConn, env: dict) -> None:
         if conn.role != "controller":
             return
         p = env["payload"]
+        to = self._player_address(env)
+        if to is None:
+            return
         group_id = p.get("group_id")
         if group_id:
             if p.get("mode", "replace") == "replace":
@@ -663,7 +697,6 @@ class Hub:
                 sync=p.get("sync"),
             )
             self.mark_wall_dirty()
-        to = env.get("to") or (f"group:{group_id}" if group_id else "all")
         fwd = self.make_env("playlist", p, to)
         await self.fanout_players(to, fwd)
 
@@ -671,17 +704,9 @@ class Hub:
         """Generic controller->players fan-out preserving payload (§9.3/§10)."""
         if conn.role != "controller":
             return
-        to = env.get("to")
-        if not to or router.parse_addr(to)[0] not in (
-                "all", "player", "group"):
-            # Derive target from payload if `to` is broker/unset.
-            p = env["payload"]
-            if p.get("device_id"):
-                to = f"player:{p['device_id']}"
-            elif p.get("group_id"):
-                to = f"group:{p['group_id']}"
-            else:
-                to = "all"
+        to = self._player_address(env)
+        if to is None:
+            return
         fwd = self.make_env(env["type"], env["payload"], to)
         await self.fanout_players(to, fwd)
 
@@ -875,12 +900,14 @@ class Hub:
     async def _on_ack(self, conn: ClientConn, env: dict) -> None:
         # Relay player acks to controllers so UIs can confirm commands.
         if conn.role == "player":
-            fwd = self.make_env("ack", env["payload"], "all")
+            payload = dict(env["payload"], device_id=conn.ident)
+            fwd = self.make_env("ack", payload, "all")
             await self.broadcast_controllers(fwd)
 
     async def _on_error(self, conn: ClientConn, env: dict) -> None:
         if conn.role == "player":
-            fwd = self.make_env("error", env["payload"], "all")
+            payload = dict(env["payload"], device_id=conn.ident)
+            fwd = self.make_env("error", payload, "all")
             await self.broadcast_controllers(fwd)
 
     async def _on_relay_to_controllers(self, conn: ClientConn, env: dict) -> None:
@@ -890,7 +917,8 @@ class Hub:
         and the controller's pending completer would always hit its timeout."""
         if conn.role != "player":
             return
-        fwd = self.make_env(env["type"], env["payload"], "all")
+        payload = dict(env["payload"], device_id=conn.ident)
+        fwd = self.make_env(env["type"], payload, "all")
         await self.broadcast_controllers(fwd)
 
     # ---- §27/§28 cache cleanup / inventory (role-safe, unicast result) ---
@@ -906,14 +934,9 @@ class Hub:
         request_id = str(payload.get("request_id") or "")
         if not request_id:
             return
-        to = env.get("to")
-        if not to or router.parse_addr(to)[0] not in ("all", "player", "group"):
-            if payload.get("device_id"):
-                to = f"player:{payload['device_id']}"
-            elif payload.get("group_id"):
-                to = f"group:{payload['group_id']}"
-            else:
-                to = "all"
+        to = self._player_address(env)
+        if to is None:
+            return
         targets = router.dedup_conns(
             router.resolve_player_targets(to, self.reg, self.players))
         target_ids = [c.ident for c in targets if c.ident]
@@ -1004,14 +1027,9 @@ class Hub:
             return
         p = env["payload"]
         request_id = p.get("request_id")
-        to = env.get("to")
-        if not to or router.parse_addr(to)[0] not in ("all", "player", "group"):
-            if p.get("device_id"):
-                to = f"player:{p['device_id']}"
-            elif p.get("group_id"):
-                to = f"group:{p['group_id']}"
-            else:
-                to = "all"
+        to = self._player_address(env)
+        if to is None:
+            return
         targets = router.dedup_conns(
             router.resolve_player_targets(to, self.reg, self.players))
         if request_id:
@@ -1065,9 +1083,13 @@ class Hub:
         while True:
             await asyncio.sleep(interval)
             if self._wall_dirty and self.controllers_online():
-                self._wall_dirty = False
-                env = self.make_env("wall", self.build_wall_payload(), "all")
-                await self.broadcast_controllers(env)
+                try:
+                    env = self.make_env("wall", self.build_wall_payload(), "all")
+                    self._wall_dirty = False
+                    await self.broadcast_controllers(env)
+                except Exception:
+                    self._wall_dirty = True
+                    log.exception("wall snapshot failed; will retry")
 
     async def sync_timeout_loop(self) -> None:
         while True:

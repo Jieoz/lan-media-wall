@@ -7,6 +7,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 import broker as broker_mod  # noqa: E402
+import envelope  # noqa: E402
 
 
 class FakeWS:
@@ -158,10 +159,11 @@ def test_controller_join_and_leave_broadcast_presence_to_existing_players():
 
             controller_ws = FakeWS()
             controller = broker_mod.ClientConn(controller_ws, "10.0.0.4")
-            hello = hub.make_env("hello", {
+            # This is an inbound controller hello, not a broker-origin frame.
+            hello = envelope.build_envelope("hello", {
                 "role": "controller", "controller_id": "ctl-1",
-            }, "broker")
-            await hub._on_hello(controller, hello)
+            }, "controller:ctl-1", "broker", "", sign=False)
+            await hub._handle_text(controller, envelope.dumps(hello), envelope.now_ms())
             joined = json.loads(player_ws.sent[-1])
             assert joined["type"] == "controller_presence"
             assert joined["payload"]["present"] is True

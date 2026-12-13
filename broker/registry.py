@@ -7,6 +7,8 @@ restart keeps group assignments and last-known IPs.
 from __future__ import annotations
 
 import json
+import logging
+import validation
 import os
 import tempfile
 import threading
@@ -81,7 +83,15 @@ class Registry:
                 data = json.load(fh)
         except (OSError, ValueError):
             return
-        for d in data.get("devices", []):
+        if not isinstance(data, dict):
+            logging.getLogger("broker.registry").warning("ignoring malformed state root")
+            return
+        devices = data.get("devices", [])
+        for d in devices if isinstance(devices, list) else []:
+            if (not validation.metadata(d) or not validation.text(d.get("device_id"), empty=False)
+                    or not validation.text(d.get("group_id", DEFAULT_GROUP), empty=False)):
+                logging.getLogger("broker.registry").warning("ignoring malformed device record")
+                continue
             dev = Device(
                 device_id=d["device_id"],
                 device_name=d.get("device_name", ""),
@@ -93,7 +103,10 @@ class Registry:
                 capabilities=d.get("capabilities", []),
             )
             self._devices[dev.device_id] = dev
-        self._groups = data.get("groups", {})
+        groups = data.get("groups", {})
+        if isinstance(groups, dict):
+            self._groups = {gid: meta for gid, meta in groups.items()
+                            if validation.text(gid, empty=False) and validation.metadata(meta)}
 
     def _save_locked(self) -> None:
         data = {
@@ -124,6 +137,10 @@ class Registry:
                  group_id: Optional[str] = None) -> Device:
         """Upsert a device on hello. Registry is authoritative for group_id:
         an existing assignment is kept unless the device is brand new."""
+        validation.require_id(device_id)
+        validation.require_metadata(dict(device_name=device_name, platform=platform,
+                                        app_version=app_version, ip=ip, screen=screen,
+                                        capabilities=capabilities, group_id=group_id))
         with self._lock:
             dev = self._devices.get(device_id)
             if dev is None:
@@ -171,6 +188,8 @@ class Registry:
                 pass
 
     def assign_group(self, device_id: str, group_id: str) -> bool:
+        validation.require_id(device_id)
+        validation.require_id(group_id)
         with self._lock:
             dev = self._devices.get(device_id)
             if dev is None:
@@ -196,6 +215,8 @@ class Registry:
             ]
 
     def set_group_meta(self, group_id: str, **kv: Any) -> None:
+        validation.require_id(group_id)
+        validation.require_metadata(kv)
         with self._lock:
             meta = self._groups.setdefault(group_id, {})
             meta.update({k: v for k, v in kv.items() if v is not None})
@@ -207,6 +228,8 @@ class Registry:
         """Create an empty group (§18.1). Idempotent: if it already exists,
         the given meta fields are merged (no-op when nothing to change).
         Returns True if a new group was created, False if it already existed."""
+        validation.require_id(group_id)
+        validation.require_metadata(dict(name=name if name is not None else '', sync=sync))
         with self._lock:
             existed = group_id in self._groups
             meta = self._groups.setdefault(group_id, {})
@@ -221,6 +244,8 @@ class Registry:
                      sync: Optional[bool] = None) -> bool:
         """Update an existing group's meta (§18.2). Only provided fields change.
         Returns False if the group does not exist (and is not auto-created)."""
+        validation.require_id(group_id)
+        validation.require_metadata(dict(name=name if name is not None else '', sync=sync))
         with self._lock:
             if group_id not in self._groups and group_id not in {
                     d.group_id for d in self._devices.values()}:
@@ -238,6 +263,8 @@ class Registry:
         """Delete a group (§18.3); members fall back to `reassign_to`.
         The DEFAULT_GROUP cannot be deleted. Returns the list of device_ids
         that were reassigned (so the caller can notify those players)."""
+        validation.require_id(group_id)
+        validation.require_id(reassign_to)
         with self._lock:
             if group_id == DEFAULT_GROUP:
                 return []

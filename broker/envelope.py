@@ -11,6 +11,7 @@ import hmac
 import json
 import time
 import uuid
+import validation
 from collections import OrderedDict
 from typing import Any, Optional
 
@@ -192,8 +193,16 @@ def parse(raw: str) -> dict:
             raise MalformedEnvelope(f"missing field: {key}")
     if not isinstance(env["payload"], dict):
         raise MalformedEnvelope("payload is not an object")
-    if not isinstance(env["ts"], int):
+    if type(env["ts"]) is not int or type(env["v"]) is not int or env["v"] != 1:
         raise MalformedEnvelope("ts is not an int")
+    for key in ("type", "msg_id", "from", "to"):
+        if not validation.text(env[key], maximum=512, empty=key == "to"):
+            raise MalformedEnvelope(f"invalid {key}")
+    sig = env["sig"]
+    if not isinstance(sig, str) or len(sig) > 256 or not sig.isascii():
+        raise MalformedEnvelope("invalid sig")
+    if not validation.metadata(env["payload"]):
+        raise MalformedEnvelope("invalid metadata")
     return env
 
 
