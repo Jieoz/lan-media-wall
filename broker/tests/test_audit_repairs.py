@@ -383,6 +383,59 @@ async def test_B08_ready_sibling_starts_when_last_waiter_stops(hub):
     assert not messages(a, 'play_at')
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('finish', ['all', 'timeout', 'none', 'stop'])
+async def test_independent_group_cache_barrier(hub, finish):
+    a = await peer(hub, 'player', 'a')
+    b = await peer(hub, 'player', 'b')
+    ctl = await peer(hub, 'controller', 'c')
+    job = dict(group_id='g', playlist_id='pl', push_id='push')
+    await frame(hub, ctl, 'playlist', dict(job, sync=False, items=[{'item_id':'one'}]), 'group:g')
+    sid = await frame(hub, ctl, 'prepare', dict(job, prefetch=True), 'group:g')
+    for member in (a, b):
+        assert not messages(member, 'play_at')
+        prep, = messages(member, 'prepare')
+        assert prep['payload']['prefetch'] is True
+        assert prep['payload']['prepare_id'] == prep['payload']['sync_session_id'] == sid
+    session = hub.sync.get(sid)
+    assert session.timeout_ms == hub.cfg['prefetch_barrier_timeout_ms']
+    ready = dict(job, prepare_id=sid, sync_session_id=sid, ready=True)
+    if finish != 'none':
+        await frame(hub, a, 'ready', ready)
+    await frame(hub, b, 'ready', dict(ready, ready=False))
+    assert all(not messages(m, 'play_at') for m in (a, b))
+    if finish == 'stop':
+        await frame(hub, ctl, 'stop', {}, 'group:g')
+    if finish in ('timeout', 'none'):
+        session.created_ms -= session.timeout_ms + 1
+        await hub.check_sync_timeouts()
+    await frame(hub, b, 'ready', ready)
+    assert hub.sync.get(sid) is None
+    for member in (a, b):
+        starts = messages(member, 'play_at')
+        if finish == 'all' or (member is a and finish == 'timeout'):
+            start, = starts
+            assert start['payload']['sync_session_id'] == sid
+            assert not start['payload'].get('direct')
+        else:
+            assert not starts
+    if finish == 'all':
+        assert messages(a, 'play_at')[0]['payload'] == messages(b, 'play_at')[0]['payload']
+
+
+@pytest.mark.asyncio
+async def test_independent_group_direct_start_is_explicit(hub):
+    a = await peer(hub, 'player', 'a')
+    ctl = await peer(hub, 'controller', 'c')
+    job = dict(group_id='g', playlist_id='pl', push_id='push')
+    await frame(hub, ctl, 'playlist', dict(job, sync=False, items=[{'item_id':'one'}]), 'group:g')
+    sid = await frame(hub, ctl, 'prepare', job, 'group:g')
+    assert not messages(a, 'prepare') and hub.sync.get(sid) is None
+    start, = messages(a, 'play_at')
+    assert start['payload']['sync_session_id'] == sid
+    assert start['payload']['direct'] is True
+
+
+@pytest.mark.asyncio
 async def test_B08_immediate_start_replaces_pending_barrier(hub):
     a = await peer(hub, 'player', 'a')
     b = await peer(hub, 'player', 'b')

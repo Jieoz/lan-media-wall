@@ -1,8 +1,8 @@
 # LAN Media Wall · 局域网多设备群控播放系统
 
-> **候选版本：v1.19.16+1206**（正式 Release 尚未创建）。版本真相源为
-> `remote_flutter/pubspec.yaml`；根目录与各模块 README 的版本说明区分正式版与候选，
-> 其余版本号均属于历史记录。
+> **源码版本 v1.19.16+1206**，由 `remote_flutter/pubspec.yaml` 统一定义。
+> 安装包与校验清单见 [GitHub Releases](https://github.com/Jieoz/lan-media-wall/releases)。
+> 使用 Broker 模式时先更新 Broker，再更新播放端和控制端。
 
 > **v1.19.16 — 同步会话与发布门禁修复：** 本版覆盖 Broker、控制端、Android/Windows
 > Player 和 OTA 工具链。修复重点为目标投递范围、媒体缓存完整性、连接迁移、
@@ -459,7 +459,7 @@ Android 被控端锁定 minSdk 19(Android 4.4.2),纯内网 kiosk。装机与自�
 
 ### 发版清单(release checklist)
 
-**当前正式版本：`v1.19.15+1205`**。待验候选为 `v1.19.16+1206`；正式发布以同一 Git SHA 的 Android、Flutter、Broker、Windows 和总 CI 门禁、签名与摘要核验为准。
+**本版 `v1.19.16+1206`** 的正式发布以同一 Git SHA 的 Android、Flutter、Broker、Windows 和总 CI 门禁、签名与摘要核验为准。
 
 > **`1.18.2+1182` 发布安全远程配置合同。**普通 `configure_device` 只允许低风险字段并采用 revision/逐字段回执；连接与密钥分别走独立命令，所有状态快照和回执均脱敏。
 

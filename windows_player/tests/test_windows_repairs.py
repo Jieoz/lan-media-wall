@@ -984,6 +984,108 @@ def test_win30_play_at_rejects_ambiguous_identity(player, bad):
     asyncio.run(asyncio.wait_for(scenario(), 3))
 
 
+def test_broker_welcome_restores_authoritative_group_before_direct_play(player):
+    async def scenario():
+        p = player()
+        p.ws = Wire()
+        env = {'from': 'broker', 'to': f'player:{p.device_id}'}
+        await p._on_message('welcome', dict(assigned=True, group_id='lobby'), env)
+        assert p.state.group_id == p.group_id == 'lobby'
+        await p._on_message('welcome', dict(assigned=False, group_id='wrong'), env)
+        assert p.group_id == 'lobby'
+        job = await _visual(p, 'video', group_id='lobby', sync=False)
+        await p._on_message('play_at', dict(job, group_id='lobby', direct=True,
+                                            sync_session_id='D'), env)
+        await p._play_task
+        assert p.play_state == 'playing'
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+def test_independent_broker_direct_start_once(player):
+    async def scenario():
+        p = player()
+        job = await _visual(p, 'video', sync=False)
+        direct = dict(job, group_id=p.group_id, direct=True, sync_session_id='D1', play_at=1)
+        env = {'from': 'broker', 'to': f'player:{p.device_id}'}
+        await p._on_message('play_at', direct, env)
+        assert p._play_task is not None
+        await p._play_task
+        assert p.play_state == 'playing' and p.state.last_task['index'] == 0
+        await p._on_message('play_at', direct, env)
+        await p._play_task
+        p.mpv.set_pause.assert_called_once_with(False)
+        await p._on_message('stop', {}, {})
+        await p._on_message('play_at', dict(direct, sync_session_id='D2'), env)
+        assert p.play_state == 'idle' and p.state.last_task is None
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize('case', ['group', 'owner', 'sync', 'missing-id', 'prepared', 'navigate'])
+def test_direct_start_cannot_bypass_current_scope(player, case):
+    async def scenario():
+        p = player()
+        job = await _visual(p, 'video', 'video', sync=case == 'sync')
+        direct = dict(job, group_id=p.group_id, direct=True, sync_session_id='D1', play_at=1)
+        if case == 'group':
+            direct['group_id'] = 'other'
+        if case == 'owner':
+            p.ws = Wire()
+        if case == 'missing-id':
+            del direct['sync_session_id']
+        if case == 'prepared':
+            await p._on_message('prepare', dict(job, prepare_id='D1', sync_session_id='D1'), {})
+        if case == 'navigate':
+            await p._on_message('next', {}, {})
+        p.mpv.reset_mock()
+        await p._on_message('play_at', direct, {'from':'broker', 'to':f'player:{p.device_id}'})
+        if p._play_task:
+            await p._play_task
+        assert not p.mpv.mock_calls
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize('action', ['reconnect', 'p2p', 'assign', 'configure'])
+def test_new_link_or_group_retires_primed_video(player, action):
+    async def scenario():
+        p = player()
+        job = await _visual(p, 'video', sync=False)
+        current = dict(job, sync_session_id='S')
+        await p._on_message('prepare', dict(current, prepare_id='S'), {})
+        assert _ready(p) == [True]
+        if action == 'reconnect':
+            await p._on_connect()
+        elif action == 'p2p':
+            await p._on_p2p_connect()
+        else:
+            cmd = 'assign_group' if action == 'assign' else 'configure_device'
+            await p._on_message(cmd, dict(device_id=p.device_id, group_id='other'), {})
+            assert p.group_id == 'other'
+        p.mpv.reset_mock()
+        await p._on_message('play_at', current, {})
+        if p._play_task:
+            await p._play_task
+        assert not p.mpv.mock_calls and p.state.last_task is None
+        fresh = dict(job, sync_session_id='new')
+        await p._on_message('prepare', dict(fresh, prepare_id='new'), {})
+        await p._on_message('play_at', fresh, {})
+        await p._play_task
+        p.mpv.set_pause.assert_called_once_with(False)
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+def test_cache_barrier_echoes_both_session_ids_when_sync_is_off(player):
+    async def scenario():
+        p = player()
+        job = await _visual(p, 'video', sync=False)
+        await p._on_message('prepare', dict(job, prefetch=True, prepare_id='S', sync_session_id='S'), {})
+        reply, = [a[1] for a, _ in p.ws.sent if a[0] == 'ready']
+        assert reply['ready'] and reply['prepare_id'] == reply.get('sync_session_id') == 'S'
+        await p._on_message('play_at', dict(job, sync_session_id='S'), {})
+        await p._play_task
+        p.mpv.set_pause.assert_called_once_with(False)
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
 async def _music(p):
     from unittest.mock import Mock
     p.ws = Wire()

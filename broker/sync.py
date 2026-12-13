@@ -6,8 +6,8 @@ Flow (sync=true):
   broker collects ready (all online members, or 2s timeout) then computes
   play_at = server_now + buffer_ms and broadcasts play_at to the group.
 
-For sync=false the broker skips the handshake entirely and emits play_at=now
-to the single target (handled in broker.py).
+An ordinary independent group start skips the handshake (direct play_at=now).
+Explicit prefetch barriers and single-device starts always collect ready.
 
 This module is the pure state machine: no sockets, no asyncio. broker.py owns
 the timer and the actual fan-out; it calls into SyncSession/SyncManager.

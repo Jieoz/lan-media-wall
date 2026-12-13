@@ -448,7 +448,7 @@ items 内容变化才重建队列。重启后必须从持久化列表恢复该�
 ```
 - 各 player 按 §8.2 折算，在本地目标时刻起播；只有仍与当前已接受会话、push 和节目单匹配的 `play_at` 才能消费预加载或写入恢复状态。
 - Broker sets `sync_session_id = prepare_id` to the originating controller `prepare` identity and carries it through the corresponding `play_at`; P2P uses the prepare envelope identity. The outgoing broker fanout envelope may have its own transport `msg_id`. P2P `ready` echoes the same payload identity, and `play_at` preserves it while using a fresh envelope `msg_id`.
-- `sync=false` 的独立即时播放可直接发送 `play_at`，不要求先有 `prepare`；停止、替换、清空或连接重建后不得接受旧的直接起播帧。老端可忽略新增身份字段，保持旧协议行为。
+- 仅在整组 `sync=false` 且未请求 `prefetch:true` 时，Broker 可跳过播放器端 `prepare`，对每个目标单发 `play_at`，包含 `direct:true` 和本次请求的 `sync_session_id`。有会话 ID 却缺少直接起播标记的帧不得在 Windows 上作为未准备的直接起播。停止、替换、清空或连接重建后旧的指令失效。
 - Player 可在 `status.loop_sync` 回报 `session_id`、`item_id`、`play_at`、
   `boundary_count`、`correction_count`、`drift_ms`、`expected_position_ms`、
   `tolerance_ms` 和 `mode`。该诊断不能代替真实画面验收。
@@ -468,7 +468,7 @@ items 内容变化才重建队列。重启后必须从持久化列表恢复该�
 | `reboot` | `device_id?`,`group_id?` | **整机重启——单独的高危动作**(v1.14.2,§10):上发 `REBOOT`。⚠️ QZX_C1 warm reboot 会导致 SDIO Wi-Fi 卡初始化超时(-110)、wlan0 消失且只有冷启动能恢复,故与 app-only 的 `restart` 严格区分,控制端二次强确认后才下发。日常重启用 `restart` |
 | `set_schedule` | `schedule:[{cron,playlist_id}]` | 定时编排(几点切哪个 playlist) |
 
-> **同步 vs 各播各的**：`playlist.sync=true` → 走 §9.1–9.2 三段握手同步起播;`sync=false`(典型场景:每台设备自成一组) → broker 直接对单机下 `play_at=now`，各放各的。**同一套消息，sync 标志切换两种模式。**
+> 普通整组播放在 `playlist.sync=true` 时走 §9.1–9.2 的握手流程，在 `sync=false` 时由 Broker 对各台发送 `play_at=now`。单台定向播放和 §21 缓存后播放始终先收集就绪回执。
 
 ---
 
@@ -603,7 +603,7 @@ lmw://pair?host=<ip>&port=<8770>&group=<gid>&mode=<open|optional|required>&psk=<
 ### 16.1 `prepare` ↔ `ready` ↔ `play_at` 会话关联
 - **Current contract**: `prepare_id` and `sync_session_id` identify the originating `prepare` (`prepare.msg_id` from the controller, or the P2P prepare envelope `msg_id`); `ready` echoes them and the corresponding `play_at` preserves `sync_session_id`.
 - 玩家停止、清空、替换节目单、前进/后退或重建 transport 时撤销本地未消费的准备和计划起播。被撤销的会话不得通过迟到 READY、超时、重连或历史节目单重新触发。
-- `sync=false` 直接即时起播不经过握手；只有在未被后续 stop/replace/clear/transport generation 撤销时才接受。
+- `sync=false` 的普通整组即时起播遵循 §9.2 的 `direct` 规则。显式 `prefetch:true` 优先，仍须按 §21 收齐就绪回执或等到超时。
 
 ### 16.2 `time_sync_ack` 关联(同毫秒 `t1` 碰撞)
 - **正式契约(fallback)**:`time_sync_ack.payload = {t1(echo), t2, t3}`,客户端按回显的 `t1` 关联请求。
@@ -828,6 +828,7 @@ v1.4 引入显式分组管理命令(controller→broker),broker 侧落到注册�
   待缓存完成后再回 `ready:true`。broker/协调端据此收齐。
 
 ### 21.2 栅栏与超时 (broker 模式)
+- `prepare.prefetch=true` 对本次起播生效，与节目单的 `sync` 开关无关。等待期间不发送直接起播指令，也不改变节目单后续的轮播策略。
 - broker 收齐组内所有(在线)成员的 `ready:true` → 广播 `play_at`(§9.2),全员同一 `play_at` 从 `start_index=0` 起播。
 - 超时:等待上限默认 **120s**(可配 `prefetch_barrier_timeout_ms`,区别于 §9 的短 `ready_timeout_ms`)。
   到时对**已就绪者**起播,并在设备墙/日志**明确标出未就绪台**(不静默)。

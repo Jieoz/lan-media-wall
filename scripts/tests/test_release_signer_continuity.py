@@ -18,8 +18,8 @@ CERT = 'AB' * 32
 def runner(args, **kwargs):
     name = Path(args[-1]).name
     if args[0] == 'aapt2':
-        code = 3204 if 'arm64' in name else 1204
-        return SimpleNamespace(stdout=f"package: name='test' versionCode='{code}' versionName='1.19.14'\n")
+        code = 3205 if 'arm64' in name else 1205
+        return SimpleNamespace(stdout=f"package: name='test' versionCode='{code}' versionName='1.19.15'\n")
     return SimpleNamespace(stdout=f'Signer #1 certificate SHA-256 digest: {CERT}\n')
 
 
@@ -29,15 +29,20 @@ def baseline(root):
     return root
 
 
+def test_previous_release_is_last_shipped_version():
+    assert all('/download/v1.19.15/LANMediaWall-v1.19.15-' in url
+               for url, _ in M.PREVIOUS_RELEASE_APKS.values())
+
+
 def test_previous_release_matching_signer_and_increasing_build(tmp_path):
     receipt = M.verify_previous_release(baseline(tmp_path), build=1206, candidate_version='1.19.16',
         expected_cert_sha256=CERT, aapt2='aapt2', apksigner='apksigner', runner=runner)
-    assert receipt['tag'] == 'v1.19.14'
-    assert receipt['build'] == 1204
+    assert receipt['tag'] == 'v1.19.15'
+    assert receipt['build'] == 1205
     assert receipt['signer_sha256'] == CERT.lower()
 
 
-@pytest.mark.parametrize('build', [1203, 1204])
+@pytest.mark.parametrize('build', [1203, 1204, 1205])
 def test_previous_release_rejects_nonincreasing_build(tmp_path, build):
     with pytest.raises(ValueError, match='strictly greater'):
         M.verify_previous_release(baseline(tmp_path), build=build, candidate_version='1.19.16',
@@ -57,9 +62,9 @@ def test_previous_release_rejects_rotated_signer_for_either_role(tmp_path, role)
             expected_cert_sha256=CERT, aapt2='aapt2', apksigner='apksigner', runner=bad_runner)
 
 
-@pytest.mark.parametrize('version', ['1.19.14', '1.19.13'])
+@pytest.mark.parametrize('version', ['1.19.15', '1.19.14', '1.19.13'])
 def test_previous_release_rejects_nonincreasing_version(tmp_path, version):
-    with pytest.raises(ValueError, match='newer than v1.19.14'):
+    with pytest.raises(ValueError, match='newer than v1.19.15'):
         M.verify_previous_release(baseline(tmp_path), build=1206, candidate_version=version,
             expected_cert_sha256=CERT, aapt2='aapt2', apksigner='apksigner', runner=runner)
 
@@ -72,7 +77,7 @@ def test_previous_release_rejects_missing_apk(tmp_path):
 def test_previous_release_rejects_wrong_internal_version(tmp_path):
     def bad(args, **kwargs):
         out = runner(args, **kwargs)
-        out.stdout = out.stdout.replace("versionName='1.19.14'", "versionName='1.19.13'")
+        out.stdout = out.stdout.replace("versionName='1.19.15'", "versionName='1.19.14'")
         return out
     with pytest.raises(ValueError, match='versionName/versionCode'):
         M.verify_previous_release(baseline(tmp_path), build=1206, candidate_version='1.19.16',
@@ -81,7 +86,7 @@ def test_previous_release_rejects_wrong_internal_version(tmp_path):
 
 def test_public_download_checks_pinned_bytes_and_passes_no_credentials(tmp_path, monkeypatch):
     body = b'fixture download'
-    pins = {name: (f'https://github.com/Jieoz/lan-media-wall/releases/download/v1.19.14/{name}', hashlib.sha256(body).hexdigest())
+    pins = {name: (f'https://github.com/Jieoz/lan-media-wall/releases/download/v1.19.15/{name}', hashlib.sha256(body).hexdigest())
             for name in ('app-release.apk', 'app-arm64-v8a-release.apk')}
     monkeypatch.setattr(M, 'PREVIOUS_RELEASE_APKS', pins)
     class Opener:

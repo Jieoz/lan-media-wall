@@ -606,20 +606,21 @@ class Hub:
         seek_ms = p.get("seek_ms", 0)
         push_id = p.get("push_id", "")
 
-        if not sync_flag:
-            # sync=false -> play immediately on each member, no handshake.
+        # A cache barrier gates this start even when subsequent playback is
+        # independent. Only an ordinary independent start may skip prepare.
+        barrier = bool(p.get("prefetch"))
+        if not sync_flag and not barrier:
             self.sync.cancel_members(members)
             await self._emit_play_at(group_id, playlist_id, start_index,
                                      seek_ms, clock.server_time_ms(),
                                      list(members), push_id,
-                                     sync_session_id=env["msg_id"])
+                                     sync_session_id=env["msg_id"], direct=True)
             return
 
         # §21.2 prefetch barrier: when the controller flags this prepare as a
         # cache-gated start (`prefetch:true`), use the long barrier timeout so
         # members have time to finish downloading before we start whoever's
         # ready. Otherwise the short §9 ready timeout applies.
-        barrier = bool(p.get("prefetch"))
         timeout_ms = (self.cfg.get("prefetch_barrier_timeout_ms")
                       if barrier else None)
         # Fan the prepare out to members and open a ready-collection session.
@@ -670,7 +671,7 @@ class Hub:
     async def _emit_play_at(self, group_id: str, playlist_id, start_index: int,
                             seek_ms: int, play_at: int,
                             targets: List[str], push_id: str = "",
-                            sync_session_id: str = "") -> None:
+                            sync_session_id: str = "", *, direct: bool = False) -> None:
         payload = {
             "playlist_id": playlist_id,
             "group_id": group_id,
@@ -681,6 +682,8 @@ class Hub:
         }
         if sync_session_id:
             payload["sync_session_id"] = sync_session_id
+        if direct:
+            payload["direct"] = True
         # Empty means zero delivery, never an implicit whole-group start.
         if targets:
             for device_id in targets:

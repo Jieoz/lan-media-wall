@@ -20,6 +20,8 @@ Stops, replacement/clear, navigation and transport rebuild retire the local
 pending prepare and scheduled start. A late ready, timeout or play_at cannot
 consume a newer prime or rewrite recovery state.
 
+## 3. Device status fields
+
 §5.2 says devices carry "a subset of the §5.1 status fields + last_seen" but
 doesn't enumerate which. The broker currently forwards the full last `status`
 payload plus `device_name`, `group_id`, `last_ip`, `online`, `last_seen`.

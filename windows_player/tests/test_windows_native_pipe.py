@@ -1,4 +1,4 @@
-"""Cloud Windows lane: real Win32 named pipe, not mpv/device execution.
+"""Cloud Windows lane: real Win32 named pipe and bundled mpv IPC.
 
 Linux skips explicitly. No external server or credentials; pipe is per-test.
 """
@@ -56,3 +56,49 @@ def test_native_pipe_stall_deadline_close_and_watchdog_recovery():
     finally:
         ctl.close(); k.DisconnectNamedPipe(handle); k.CloseHandle(handle)
         thread.join(2)
+
+
+def test_bundled_mpv_prime_seek_play_stop(tmp_path):
+    """Use the same executable that the Windows workflow packages."""
+    from pathlib import Path
+    import subprocess
+    import wave
+
+    exe = Path(__file__).resolve().parents[2] / 'mpv_runtime' / 'mpv.exe'
+    if not exe.is_file() and not os.getenv('GITHUB_ACTIONS'):
+        pytest.skip('needs the Windows build runtime')
+    assert exe.is_file()
+    clip = tmp_path / 'sample.wav'
+    with wave.open(str(clip), 'wb') as wav:
+        wav.setparams((1, 2, 44100, 0, 'NONE', ''))
+        wav.writeframes(b'\x00\x00' * (44100 * 8))
+    pipe = r'\\.\pipe\lmw-mpv-test-' + uuid.uuid4().hex
+    ctl = MpvController(pipe)
+    proc = subprocess.Popen([str(exe), '--no-config', '--idle=yes', '--no-terminal',
+                             '--ao=null', '--vo=null', '--input-ipc-server=' + pipe],
+                            cwd=tmp_path, stdin=subprocess.DEVNULL)
+    try:
+        ctl.connect()
+        ctl.play_paused(str(clip), seek_ms=1000)
+        assert ctl.get_property('pause') is True
+        pos = ctl.get_property('time-pos')
+        assert abs(pos - 1.0) <= 0.1
+        ctl.set_pause(False)
+        deadline = time.monotonic() + 4
+        while ctl.get_property('time-pos') <= pos:
+            assert time.monotonic() < deadline, 'unpause did not advance playback'
+            time.sleep(0.025)
+        ctl.stop()
+        deadline = time.monotonic() + 4
+        while not ctl.get_property('idle-active'):
+            assert time.monotonic() < deadline, 'stop did not return to idle'
+            time.sleep(0.025)
+    finally:
+        ctl.close()
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)

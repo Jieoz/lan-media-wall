@@ -200,17 +200,18 @@ def verify_android_apks(
 
 
 # Immutable previous release, independent of a mutable repository cert override.
-# SHA-256 values are the public GitHub release asset digests for v1.19.14.
+# SHA-256 values are the public GitHub release asset digests for the pinned tag.
+PREVIOUS_VERSION = '1.19.15'
+PREVIOUS_BUILD = 1205
+_PREVIOUS_URL = f'https://github.com/Jieoz/lan-media-wall/releases/download/v{PREVIOUS_VERSION}/LANMediaWall-v{PREVIOUS_VERSION}'
 PREVIOUS_RELEASE_APKS = {
     "app-release.apk": (
-        "https://github.com/Jieoz/lan-media-wall/releases/download/v1.19.14/"
-        "LANMediaWall-v1.19.14-Player-Android.apk",
-        "205818fea9bc4411c9ea0a523d89ff98d83f6281b84abdd34b5132e8562e47c7",
+        f"{_PREVIOUS_URL}-Player-Android.apk",
+        "ec522b1abcb4f9211b7c181865e47bd8a641413e700de911c31b49590a86eef8",
     ),
     "app-arm64-v8a-release.apk": (
-        "https://github.com/Jieoz/lan-media-wall/releases/download/v1.19.14/"
-        "LANMediaWall-v1.19.14-Controller-ARM64-v8a.apk",
-        "ad5c738fa76805646784b159838dc9d4cede3b6185516ecdbeb0c7a2e3c42d79",
+        f"{_PREVIOUS_URL}-Controller-ARM64-v8a.apk",
+        "5c73dc9f8df30de4833b283af694c92b0f13d3be6a416664838ea833318d9302",
     ),
 }
 
@@ -243,21 +244,20 @@ def verify_previous_release(
 ) -> dict:
     if {p.name for p in source.glob("*.apk")} != set(PREVIOUS_RELEASE_APKS):
         raise ValueError("previous release APK set must contain Player and Controller ARM64")
-    # Reuse the same real aapt/apksigner verifier as the candidate; previous
-    # Flutter ARM64 code is 2000 + 1204, whereas the Player code is 1204.
-    verify_android_apks(source, version="1.19.14", build=1204,
+    # The common verifier applies the Flutter split ABI offset.
+    verify_android_apks(source, version=PREVIOUS_VERSION, build=PREVIOUS_BUILD,
                         expected_cert_sha256=expected_cert_sha256,
                         aapt2=aapt2, apksigner=apksigner, runner=runner)
     try:
         candidate_parts = tuple(int(part) for part in candidate_version.split("."))
-        previous_parts = (1, 19, 14)
+        previous_parts = tuple(map(int, PREVIOUS_VERSION.split('.')))
     except (AttributeError, ValueError) as exc:
         raise ValueError("candidate version must be X.Y.Z") from exc
     if len(candidate_parts) != 3 or candidate_parts <= previous_parts:
-        raise ValueError("candidate version must be newer than v1.19.14")
-    if build <= 1204:
-        raise ValueError("candidate build must be strictly greater than v1.19.14 build 1204")
-    return {"tag": "v1.19.14", "build": 1204,
+        raise ValueError(f"candidate version must be newer than v{PREVIOUS_VERSION}")
+    if build <= PREVIOUS_BUILD:
+        raise ValueError(f"candidate build must be strictly greater than v{PREVIOUS_VERSION} build {PREVIOUS_BUILD}")
+    return {"tag": f"v{PREVIOUS_VERSION}", "build": PREVIOUS_BUILD,
             "candidate_version": candidate_version,
             "signer_sha256": _normalise_cert(expected_cert_sha256),
             "apks": {name: digest for name, (_, digest) in PREVIOUS_RELEASE_APKS.items()}}

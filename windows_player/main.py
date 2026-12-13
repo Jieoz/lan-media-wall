@@ -157,6 +157,8 @@ class Player:
         self._preparation: Optional[_Preparation] = None
         self._visual_generation = 0
         self._play_at_blocked = False
+        self._direct_owner = None
+        self._direct_sessions = envelope.ReplayCache()
         self.index = 0
         current_mode = PlaybackMode.parse(self.state.runtime_mode) or PlaybackMode.VISUAL
         previous_mode = (PlaybackMode.parse(self.state.previous_active_mode)
@@ -311,8 +313,9 @@ class Player:
         self._active_transport_generation = generation
 
         async def on_message(type_, payload, env):
-            if (type_ == "welcome" and
-                    generation == self._active_transport_generation):
+            if generation != self._active_transport_generation:
+                return
+            if type_ == "welcome":
                 self._welcomed_transport_generation = generation
             await self._on_message(type_, payload, env)
 
@@ -365,6 +368,7 @@ class Player:
     async def _on_p2p_connect(self) -> None:
         """When a controller connects to our p2p server, surface its presence so
         the thumbnail gate (§6.4) opens — the controller is now watching."""
+        self._retire_start_context()
         self.controller_present = True
 
     # --- startup ------------------------------------------------------
@@ -449,6 +453,7 @@ class Player:
 
     # --- §4 hello on (re)connect -------------------------------------
     async def _on_connect(self) -> None:
+        self._retire_start_context()
         await self.ws.send("hello", {
             "role": "player",
             "device_id": self.device_id,
@@ -803,10 +808,13 @@ class Player:
         }
 
     async def _h_welcome(self, payload, env) -> None:
-        # broker may override our group assignment via snapshot; honor it if
-        # explicitly present for this device.
         if payload.get("assigned") is False:
             self._errors.append("not-assigned")
+            return
+        # §4.2 includes group assignments made while this player was offline.
+        if (env.get('from') == 'broker' and env.get('to') == f'player:{self.device_id}'
+                and payload.get('assigned') is True):
+            self._adopt_group(payload.get('group_id'))
 
     async def _diagnostic_text(self) -> str:
         snap = await self._mpv("snapshot") or {}
@@ -1040,6 +1048,8 @@ class Player:
             self._cancel_session_tasks()
             self._play_at_blocked = False
             self.playlist = dict(payload)
+            if payload.get('sync') is False:
+                self._direct_owner = self.ws
             self.index = 0
             self.state.store_playlist(self.playlist)
             self.downloader.prefetch(items)
@@ -1109,6 +1119,8 @@ class Player:
             return
         reply = {"device_id": self.device_id, "playlist_id": pid,
                  "prepare_id": prepare_id, "group_id": group_id, "ready": False}
+        if session is not None:
+            reply['sync_session_id'] = session
         items = pl.get("items", [])
         if not 0 <= start_index < len(items):
             await owner.send("ready", reply)
@@ -1192,6 +1204,13 @@ class Player:
                 not session or payload.get("prepare_id", session) != session):
             return
         prep = self._preparation
+        direct = payload.get('direct') is True
+        if direct and (prep is not None or 'prepare_id' in payload or
+                       not isinstance(session, str) or not session.strip() or
+                       self._direct_owner is None or self._direct_owner is not self.ws or
+                       env.get('from') != 'broker' or env.get('to') != f'player:{self.device_id}' or
+                       payload.get('group_id') != self.group_id):
+            return
         if prep is not None:
             if (prep.owner is not self.ws or prep.consumed or prep.path is None
                     or prep.controller is not self.mpv or prep.path != str(path)
@@ -1199,11 +1218,15 @@ class Player:
                     or prep.session_id != session):
                 return
             prep.consumed = True
-        elif pl.get("sync") or session is not None:
-            return  # §9.3 only an independent direct start may skip prepare.
-        elif path is None:
-            # last-ditch: play from URL if not cached (degrade, don't go black)
-            path = item.get("url")
+        else:
+            # A session ID alone never authorizes an unprepared start. Keep
+            # sessionless legacy play_at on independent playlists only.
+            if pl.get('sync') or (session is not None and not direct):
+                return
+            if direct and self._direct_sessions.seen(session):
+                return
+            if path is None:
+                path = item.get('url')
         if path is None:
             self._errors.append("play_at-no-source")
             return
@@ -1415,8 +1438,16 @@ class Player:
         if self._paused_dwell is not None:
             self._start_dwell(self._paused_dwell)
 
+    def _retire_start_context(self) -> None:
+        """Invalidate the old link/group without stopping ongoing playback."""
+        self._pending_prepare = None
+        if self.playlist or self._preparation is not None:
+            self._play_at_blocked = True
+            self._cancel_pending_start()
+
     def _cancel_pending_start(self) -> None:
         self._visual_generation += 1
+        self._direct_owner = None
         # A cancelled start must not be replayed via the direct-start path.
         if self._preparation is not None or (self._play_task and not self._play_task.done()):
             self._play_at_blocked = True
@@ -1647,15 +1678,19 @@ class Player:
         self.muted = not self.audio_master
         await self._mpv("set_mute", self.muted)
 
+    def _adopt_group(self, gid) -> bool:
+        if not isinstance(gid, str) or not gid or gid == self.group_id:
+            return False
+        self._retire_start_context()
+        self.group_id = gid
+        if P2PServer is not None and isinstance(self.ws, P2PServer):
+            self.ws.group_id = gid
+        self.state.set_group_id(gid)
+        return True
+
     async def _h_assign_group(self, payload, env) -> None:
-        if payload.get("device_id") != self.device_id:
-            return
-        gid = payload.get("group_id")
-        if gid:
-            self.group_id = gid
-            if P2PServer is not None and isinstance(self.ws, P2PServer):
-                self.ws.group_id = gid
-            self.state.set_group_id(gid)
+        if payload.get("device_id") == self.device_id:
+            self._adopt_group(payload.get('group_id'))
 
     # --- §19 configure_device ----------------------------------------
     async def _h_configure_device(self, payload, env) -> None:
@@ -1702,11 +1737,7 @@ class Player:
                 name_dirty = True
                 applied["device_name"] = self.device_name
         gid = payload.get("group_id")
-        if isinstance(gid, str) and gid and gid != self.group_id:
-            self.group_id = gid
-            if P2PServer is not None and isinstance(self.ws, P2PServer):
-                self.ws.group_id = gid
-            self.state.set_group_id(gid)
+        if self._adopt_group(gid):
             applied["group_id"] = gid
         vol = payload.get("volume")
         if isinstance(vol, (int, float)):
@@ -1917,6 +1948,7 @@ class Player:
         process restart.
         """
         async with self._transport_rebuild_lock:
+            self._retire_start_context()
             old_ws = self.ws
             old_ws_task = self._ws_task
             try:
