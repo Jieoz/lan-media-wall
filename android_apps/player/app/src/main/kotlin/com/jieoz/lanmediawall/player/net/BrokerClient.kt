@@ -163,6 +163,17 @@ class BrokerClient(
      *  sign with the raw PSK. [authMode] still gates whether we sign at all. */
     override fun send(type: String, payload: Json, to: String): String? {
         val socket = ws ?: return null
+        return sendOn(socket, type, payload, to)
+    }
+
+    override fun replySender(): (String, Json) -> String? {
+        val socket = ws
+        return { type, payload ->
+            if (socket == null || ws !== socket) null else sendOn(socket, type, payload, "broker")
+        }
+    }
+
+    private fun sendOn(socket: WebSocket, type: String, payload: Json, to: String): String? {
         if (!connected) return null
         val env = buildOutbound(type, payload, to)
         val text = Envelope.toWire(env)

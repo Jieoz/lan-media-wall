@@ -224,6 +224,15 @@ class Downloader(
         return if (e?.state == "ready") e.path?.takeIf { ownsPath(it) && it.isFile } else null
     }
 
+    /** A ready row alone doesn't prove this version of the item is still on disk. */
+    internal fun verifiedPath(item: MediaItem): File? {
+        val file = readyPath(item.itemId) ?: return null
+        if (file != localPath(item) || !quickOk(file, item)) return null
+        val sha = item.sha256
+        if (sha != null && sha256Verified(file, sha) != true) return null
+        return file.takeIf { readyPath(item.itemId) == it }
+    }
+
     /**
      * §27/§28 cache inventory: item_id -> on-disk path for every READY entry.
      * Mirrors windows_player/downloader.py `ready_paths()`. Pure read of the
@@ -841,6 +850,13 @@ class Downloader(
             }
             if (stopped) return
             setIfCurrent(itemId, token, state = "verifying")
+            // A complete HTTP response (including a resumed 206) can still be
+            // the wrong object. Only transport short reads above are resumable.
+            if (!quickOk(part, item)) {
+                part.delete()
+                failIfCurrent(itemId, token, "size-mismatch")
+                return
+            }
             val expectedSha = item.sha256
             if (!expectedSha.isNullOrEmpty()) {
                 val actual = sha256File(part)
@@ -853,10 +869,9 @@ class Downloader(
             synchronized(this) {
                 if (inFlight[itemId] != token || stopped) return
                 checkedPart(target)
-                if (!part.renameTo(target)) {
-                    part.copyTo(target, overwrite = true)
-                    part.delete()
-                }
+                // Same-directory rename is the commit. A streaming overwrite
+                // could expose a partial target or destroy an older good copy.
+                if (!part.renameTo(target)) throw java.io.IOException("cache rename failed")
                 val e = entries.getOrPut(itemId) { CacheEntry(itemId) }
                 e.state = "ready"; e.progress = 100; e.path = target
                 inFlight.remove(itemId)

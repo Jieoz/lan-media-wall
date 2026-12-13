@@ -28,6 +28,9 @@ interface CoordinatorLink {
      */
     fun send(type: String, payload: Json, to: String = "broker"): String?
 
+    /** Capture the peer for delayed replies. Reconnecting links pin the actual socket. */
+    fun replySender(): (String, Json) -> String? = { type, payload -> send(type, payload) }
+
     /** Send a raw binary frame (thumbnail JPEG follows a thumb_meta text, §6.4). */
     fun sendBinary(data: ByteArray): Boolean
 

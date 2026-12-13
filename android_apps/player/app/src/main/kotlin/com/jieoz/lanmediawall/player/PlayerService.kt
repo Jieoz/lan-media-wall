@@ -32,6 +32,7 @@ import com.jieoz.lanmediawall.player.net.brokerClientForPlan
 import com.jieoz.lanmediawall.player.net.isOperatorConfiguredBrokerLink
 import com.jieoz.lanmediawall.player.net.AuthMode
 import com.jieoz.lanmediawall.player.net.CoordinatorLink
+import com.jieoz.lanmediawall.player.net.ReplayCache
 import com.jieoz.lanmediawall.player.net.Discovery
 import com.jieoz.lanmediawall.player.net.DiscoveryProbe
 import com.jieoz.lanmediawall.player.net.Envelope
@@ -55,6 +56,9 @@ import com.jieoz.lanmediawall.player.sync.PendingPreparePolicy
 import com.jieoz.lanmediawall.player.sync.CarouselSyncPolicy
 import com.jieoz.lanmediawall.player.update.RootInstaller
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -142,13 +146,35 @@ class PlayerService : Service() {
     private val prepareWaiter = AtomicReference<Job?>(null)
     /** playlist/prepare race: park prepare until matching push_id is adopted. */
     @Volatile private var pendingPrepare: PendingPreparePolicy.Parked? = null
-    private data class PrepareCommand(val payload: Json.Obj, val ackOf: String)
+    private data class PrepareCommand(
+        val payload: Json.Obj, val ackOf: String, val reply: (String, Json) -> String?,
+    )
     private val pendingPreparePayload = AtomicReference<PrepareCommand?>(null)
     private data class PrimedVideo(
         val owner: PlayerController, val load: Long, val playlistId: String, val pushId: String?,
         val itemId: String, val path: String, val seekMs: Long, val loop: Boolean,
     )
-    private val primedVideo = AtomicReference<PrimedVideo?>(null)
+    /** Issued once by a successful prepare. A null video is a ready still image. */
+    private data class ReadyStart(
+        val playlist: Playlist, val index: Int, val seekMs: Long, val group: String?,
+        val session: String?, val prepareId: String?, val video: PrimedVideo?,
+    ) {
+        fun matches(frame: Json.Obj, start: Int, seek: Long): Boolean {
+            if (index != start || seekMs != seek) return false
+            val target = frame["group_id"].asString()
+            if (target != null && group != null && target != group) return false
+            val id = frame["sync_session_id"].asString()?.takeIf { it.isNotBlank() }
+            val echoed = frame["prepare_id"].asString()?.takeIf { it.isNotBlank() }
+            if (echoed != null && echoed != (prepareId ?: session)) return false
+            // P2P sends prepare_id then sync_session_id. Older coordinators
+            // omit the latter entirely. A modern prepare requires its own ID.
+            return if (session != null) id == session else id == null || id == prepareId
+        }
+    }
+    private var readyStart: ReadyStart? = null
+    // Only an adopted independent push permits handshake-free starts.
+    private var directPush: String? = null
+    private val directSessions = ReplayCache()
     private val pendingPrepareToken = AtomicLong(0L)
     /** Multi-item ALL carousel epoch on the master clock (not local EOF). */
     @Volatile private var activeCarousel: ActiveCarouselSync? = null
@@ -341,9 +367,7 @@ class PlayerService : Service() {
                     deviceId = settings.deviceId,
                     clock = clock,
                     onConnect = {
-                        if (ownsTransportGeneration(transportGeneration, generation)) {
-                            onCoordinatorConnected()
-                        }
+                        if (beginConnection(generation)) onCoordinatorConnected()
                     },
                     onMessage = { type, payload, env ->
                         if (ownsTransportGeneration(transportGeneration, generation)) {
@@ -366,7 +390,7 @@ class PlayerService : Service() {
                     // §14.3: a controller dialing in is now watching → open the
                     // thumbnail gate (§6.4). We are the coordinator; no hello to send.
                     onConnect = {
-                        if (ownsTransportGeneration(transportGeneration, generation)) {
+                        if (beginConnection(generation)) {
                             controllerPresent = true
                             ConnState.set(ConnState.Phase.P2P_CONNECTED)
                         }
@@ -479,7 +503,7 @@ class PlayerService : Service() {
         serviceDestroyed = true
         activeUpdaters.forEach { it.cancel() }
         cancelDwell()
-        cancelPrepare()
+        synchronized(cacheGenerationLock) { retirePendingStart() }
         cancelLoopBoundarySync("service_destroy")
         super.onDestroy()
         scope.cancel()
@@ -935,6 +959,7 @@ class PlayerService : Service() {
     // --- inbound dispatch (§6, §9, §10) ------------------------------
     private fun onBrokerMessage(type: String, payload: Json.Obj, env: Envelope.Parsed,
         generation: Long) {
+        if (serviceDestroyed || !ownsTransportGeneration(transportGeneration, generation)) return
         when (type) {
             "cache_prefetch" -> hCachePrefetch(payload)
             // §27/§28 destructive/inventory ops. Handled OFF the generic-ack
@@ -945,9 +970,18 @@ class PlayerService : Service() {
             "music_playlist" -> { hMusicPlaylist(payload); return }
             "set_runtime_mode" -> { hSetRuntimeMode(payload); return }
             "restore_runtime_mode" -> { hRestoreRuntimeMode(payload); return }
-            "playlist" -> hPlaylist(payload)
-            "prepare" -> { hPrepare(payload, env.msgId); return }
-            "play_at" -> hPlayAt(payload)
+            // Recheck after acquiring the monitor. A transport rebuild may have
+            // retired this callback while it was waiting for another command.
+            "playlist", "prepare", "play_at", "welcome" -> synchronized(cacheGenerationLock) {
+                if (serviceDestroyed || !ownsTransportGeneration(transportGeneration, generation)) return
+                when (type) {
+                    "playlist" -> hPlaylist(payload)
+                    "prepare" -> hPrepare(PrepareCommand(payload, env.msgId, link?.replySender() ?: return))
+                    "play_at" -> hPlayAt(payload)
+                    "welcome" -> hWelcome(payload, generation)
+                    else -> Unit
+                }
+            }
             "pause" -> hPause(payload)
             "resume" -> hResume(payload)
             "stop" -> hStop(payload)
@@ -966,7 +1000,6 @@ class PlayerService : Service() {
             "rotate_device_key" -> hRotateDeviceKey(payload, env)
             "update_app" -> hUpdateApp(payload, env)
             "resume_last" -> launchRestore(explicit = true)
-            "welcome" -> hWelcome(payload, generation)
             "controller_presence" -> hControllerPresence(payload)
             else -> return
         }
@@ -981,6 +1014,7 @@ class PlayerService : Service() {
     }
 
     private fun hWelcome(payload: Json.Obj, generation: Long) {
+        if (lastBrokerWelcomeGeneration == generation) retirePendingStart()
         lastBrokerWelcomeGeneration = generation
         // §4.2: broker's group_id is authoritative for players.
         payload["group_id"].asString()?.let { gid ->
@@ -1143,6 +1177,7 @@ class PlayerService : Service() {
             restoreTask.getAndSet(null)?.cancel()
             // Cancel the active waiter but retain a matching parked command until adoption.
             cancelPrepare()
+            if (!pl.sync) directPush = pl.pushId
             cancelDwell()
             cancelLoopBoundarySync("playlist_replace")
             activeCarousel = null
@@ -1181,7 +1216,7 @@ class PlayerService : Service() {
         }
         // Keep the original command identity through adoption. Stop or a later
         // prepare must not slip between removing and re-entering a parked one.
-        unparkPayload?.let { hPrepare(it.payload, it.ackOf) }
+        unparkPayload?.let { hPrepare(it) }
     }
 
 
@@ -1312,12 +1347,9 @@ class PlayerService : Service() {
     private fun cancelMediaOwners(reason: String): Long = synchronized(cacheGenerationLock) {
         val generation = modeGeneration.incrementAndGet()
         musicStopped = reason == "stop" && runtimeModeState.current == PlaybackMode.MUSIC
-        scheduledStart.getAndSet(null)?.cancel()
+        retirePendingStart()
         restoreTask.getAndSet(null)?.cancel()
-        cancelPrepare()
         cancelDwell()
-        pendingPrepare = null
-        pendingPreparePayload.set(null)
         activeCarousel = null
         cancelLoopBoundarySync(reason)
         controllerRef?.onVideoEnded = null
@@ -1401,12 +1433,9 @@ class PlayerService : Service() {
 
     private fun clearActivePlaylist(playlistId: String) {
         val activePlaylistId = playlist?.playlistId
-        scheduledStart.getAndSet(null)?.cancel()
+        retirePendingStart()
         restoreTask.getAndSet(null)?.cancel()
-        cancelPrepare()
         cancelDwell()
-        pendingPrepare = null
-        pendingPreparePayload.set(null)
         activeCarousel = null
         cancelLoopBoundarySync("playlist_clear")
         if (runtimeModeState.current == PlaybackMode.VISUAL) controllerRef?.stop()
@@ -1469,8 +1498,9 @@ class PlayerService : Service() {
     }
 
     // --- §9.1 prepare -------------------------------------------------
-    private fun hPrepare(payload: Json.Obj, ackOf: String): Unit = synchronized(cacheGenerationLock) {
+    private fun hPrepare(command: PrepareCommand): Unit = synchronized(cacheGenerationLock) {
         if (runtimeModeState.current != PlaybackMode.VISUAL) return
+        val payload = command.payload
         val pid = payload["playlist_id"].asString()
         val groupId = payload["group_id"].asString()
         val prepareId = payload["prepare_id"].asString()
@@ -1495,9 +1525,9 @@ class PlayerService : Service() {
             PendingPreparePolicy.Decision.PARK -> {
                 // Controller fires playlist+prepare in the same tick; parking
                 // keeps the barrier alive until hPlaylist adopts the push_id.
-                cancelPrepare()
+                retirePendingStart()
                 val token = pendingPrepareToken.incrementAndGet()
-                pendingPreparePayload.set(PrepareCommand(payload, ackOf))
+                pendingPreparePayload.set(command)
                 pendingPrepare = PendingPreparePolicy.Parked(
                     playlistId = pid ?: "",
                     pushId = pushId ?: "",
@@ -1518,46 +1548,46 @@ class PlayerService : Service() {
         }
         if (pl == null || pushId.isNullOrEmpty() || pl.pushId != pushId) return
         // A fresh adopted prepare supersedes any parked race entry.
-        pendingPrepare = null
-        pendingPreparePayload.set(null)
+        retirePendingStart()
         cancelDwell()
         cancelLoopBoundarySync("prepare")
-        scheduledStart.getAndSet(null)?.cancel()
+        activeCarousel = null
         restoreTask.getAndSet(null)?.cancel()
         val generation = prepareGeneration.replace()
-        prepareWaiter.getAndSet(null)?.cancel()
-        primedVideo.set(null)
         val item = pl.items.getOrNull(startIndex)
         if (item == null) {
-            sendReady(pid, groupId, prepareId, ackOf, false)
+            sendReady(command, false)
             return
         }
         playlist = pl
         index = startIndex
         updateCacheProtection(pl)
-        val cached = downloader.readyPath(item.itemId)
+        val cached = downloader.verifiedPath(item)
         if (cached == null) {
             downloader.prefetchForeground(item)
             if (!prefetchBarrier) {
-                sendReady(pid, groupId, prepareId, ackOf, false)
+                sendReady(command, false)
                 return
             }
         }
+        val required = if (prefetchBarrier) pl.items else listOf(item)
         // Share one deadline between the cache barrier and the actual decoder prime.
         val waiter = scope.launch {
             var prime: PrimedVideo? = null
             val ready = try {
                 withTimeoutOrNull(barrierTimeoutMs) {
-                    var file = cached
-                    while (file == null) {
-                        file = downloader.readyPath(item.itemId)
-                        if (file == null) delay(500)
+                    if (prefetchBarrier) {
+                        val missing = pl.items.filter { it !== item && downloader.verifiedPath(it) == null }
+                        if (missing.isNotEmpty()) downloader.prefetch(missing)
                     }
-                    downloader.touch(file)
+                    while (required.any { !downloader.isReady(it.itemId) }) delay(500)
+                    if (required.any { downloader.verifiedPath(it) == null }) return@withTimeoutOrNull false
+                    val file = downloader.readyPath(item.itemId) ?: return@withTimeoutOrNull false
                     if (item.type == "image") return@withTimeoutOrNull true
                     val ctl = controllerRef ?: return@withTimeoutOrNull false
                     prime = primeVideo(generation, ctl, pl, item, file.absolutePath, seekMs)
-                    prime != null
+                    // Files can disappear or change while the decoder is preparing.
+                    prime != null && required.all { downloader.verifiedPath(it) != null }
                 } == true
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1565,16 +1595,17 @@ class PlayerService : Service() {
                 logEvent("prepare_failed item=${item.itemId} reason=${e.javaClass.simpleName}")
                 false
             }
-            prepareGeneration.runIfCurrent(generation) {
+            synchronized(cacheGenerationLock) {
+                if (!isActive || serviceDestroyed || !prepareGeneration.isCurrent(generation)) return@launch
                 val video = prime
-                val ok = ready && downloader.isReady(item.itemId) &&
+                val ok = ready && playlist === pl && required.all { downloader.isReady(it.itemId) } &&
                     (item.type == "image" || (video != null && video.owner === controllerRef &&
                         video.owner.ownsLoad(video.load)))
-                if (ok) {
-                    primedVideo.set(video)
+                if (sendReady(command, ok) && ok && prepareGeneration.isCurrent(generation)) {
+                    readyStart = ReadyStart(pl, startIndex, seekMs, groupId,
+                        payload["sync_session_id"].asString()?.takeIf { it.isNotBlank() }, prepareId, video)
                     playState = "buffering"
                 }
-                sendReady(pid, groupId, prepareId, ackOf, ok)
             }
         }
         prepareWaiter.set(waiter)
@@ -1604,24 +1635,36 @@ class PlayerService : Service() {
     private fun cancelPrepare() {
         prepareGeneration.cancel()
         prepareWaiter.getAndSet(null)?.cancel()
-        primedVideo.set(null)
+        readyStart = null
+        directPush = null
+        directSessions.clear()
     }
 
-    private fun sendReady(pid: String?, groupId: String?, prepareId: String?,
-                          ackOf: String, ready: Boolean) {
-        val coordinator = link ?: return
-        coordinator.send("ready", jsonObj {
+    /** Caller holds cacheGenerationLock. Never stop an already playing decoder on reconnect. */
+    private fun retirePendingStart() {
+        scheduledStart.getAndSet(null)?.cancel()
+        pendingPrepare = null
+        pendingPreparePayload.set(null)
+        cancelPrepare()
+    }
+
+    private fun sendReady(command: PrepareCommand, ready: Boolean): Boolean {
+        val payload = command.payload
+        val sent = command.reply("ready", jsonObj {
             put("device_id", settings.deviceId)
-            put("playlist_id", pid)
-            put("group_id", groupId)
-            put("prepare_id", prepareId)
+            put("playlist_id", payload["playlist_id"].asString())
+            put("group_id", payload["group_id"].asString())
+            put("prepare_id", payload["prepare_id"].asString())
+            put("push_id", payload["push_id"].asString())
+            payload["sync_session_id"].asString()?.let { put("sync_session_id", it) }
             put("ready", ready)
         })
-        coordinator.send("ack", jsonObj {
-            put("ack_of", ackOf)
+        command.reply("ack", jsonObj {
+            put("ack_of", command.ackOf)
             put("ok", ready)
             put("err", if (ready) "" else "not_ready")
         })
+        return sent != null
     }
 
     // --- §9.2 play_at (sync-critical path) ---------------------------
@@ -1632,43 +1675,87 @@ class PlayerService : Service() {
         val startIndex = payload["start_index"].asIntOrNull() ?: index
         val seekMs = payload["seek_ms"].asLongOrNull() ?: 0L
         val playAt = payload["play_at"].asLongOrNull() ?: 0L
-        val syncSessionId = payload["sync_session_id"].asString()
-            ?.takeIf { it.isNotBlank() }
-            ?: "${pushId ?: "unknown"}:$playAt:$startIndex"
-        val pl = resolvePlaylist(pid) ?: return
-        if (pushId.isNullOrEmpty() || pl.pushId != pushId) return
-        if (startIndex !in pl.items.indices) return
-        prepareGeneration.cancel()
-        prepareWaiter.getAndSet(null)?.cancel()
-        val prime = primedVideo.getAndSet(null)
-        playlist = pl
-        index = startIndex
-        updateCacheProtection(pl)
+        // History is available to prepare/resume_last only. A delayed play_at
+        // must never switch the active playlist or consume a different prime.
+        val pl = playlist ?: return
+        if (pid != pl.playlistId || pushId.isNullOrBlank() || pl.pushId != pushId ||
+            startIndex !in pl.items.indices) return
+        val accepted = readyStart
+        val syncSessionId = payload["sync_session_id"].asString()?.takeIf { it.isNotBlank() }
+            ?: payload["prepare_id"].asString()?.takeIf { it.isNotBlank() }
+            ?: "$pushId:$playAt:$startIndex"
+        if (accepted != null) {
+            if (accepted.playlist !== pl || !accepted.matches(payload, startIndex, seekMs)) return
+        } else {
+            if (pl.sync || directPush != pushId || !targetsMe(payload) ||
+                directSessions.seen(syncSessionId)) return
+        }
         val item = pl.items[startIndex]
-        val readyFile = downloader.readyPath(item.itemId)
+        val readyFile = downloader.verifiedPath(item)
+        if (accepted != null && readyFile == null) return
+        readyStart = null
+        restoreTask.getAndSet(null)?.cancel()
+        index = startIndex
         readyFile?.let { downloader.touch(it) } // §6 LRU: mark just-used
         val source = readyFile?.absolutePath ?: item.url
-        scheduledStart.getAndSet(null)?.cancel()
         cancelLoopBoundarySync("new_play_at")
+        activeCarousel = null
         cancelDwell() // §6.3: new session voids any dwell
-        persistLastTask(pid!!, startIndex, seekMs)
-        val job = scope.launch {
-            scheduledStart(source, seekMs, playAt, pl, item, syncSessionId, prime)
+        scheduleStart(source, seekMs, playAt, pl, item, syncSessionId, accepted?.video)
+    }
+
+    /** Publish the owner before dispatch, even if the dispatcher runs inline. */
+    private fun scheduleStart(uri: String, seekMs: Long, playAt: Long, pl: Playlist,
+                              item: MediaItem, session: String, prime: PrimedVideo? = null) {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            scheduledStart(uri, seekMs, playAt, pl, item, session, prime)
         }
-        scheduledStart.set(job)
+        scheduledStart.getAndSet(job)?.cancel()
+        job.start()
     }
 
     private suspend fun scheduledStart(uri: String, seekMs: Long, playAt: Long,
                                        pl: Playlist, item: MediaItem,
-                                       syncSessionId: String, prime: PrimedVideo? = null) {
+                                       syncSessionId: String, prime: PrimedVideo?) {
         val ctl = controllerRef ?: return
-        if (item.type == "image") {
-            // §6.1/§6.3: nothing to prime — wait for the sync instant, then show
-            // the still and start its dwell so the carousel advances.
-            awaitLocal(clock.toLocal(playAt))
-            ctl.showImage(uri, itemId = item.itemId)
+        val owner = currentCoroutineContext()[Job] ?: return
+        fun current() = owner.isActive && scheduledStart.get() === owner && !serviceDestroyed &&
+            runtimeModeState.current == PlaybackMode.VISUAL && controllerRef === ctl &&
+            playlist?.playlistId == pl.playlistId && playlist?.pushId == pl.pushId && currentItem() == item
+        val localTarget = clock.toLocal(playAt)
+        val loop = singleLoop(pl)
+        if (item.type != "image") synchronized(cacheGenerationLock) {
+            if (!current()) return
+            ctl.onVideoEnded = { onCurrentEnded() }
+            ctl.armLoopOverlay(if (loop) item.itemId else null)
+            // Reopening a primed source tears down the single OEM decoder.
+            if (prime == null || prime.owner !== ctl || !ctl.ownsLoad(prime.load) ||
+                prime.playlistId != pl.playlistId || prime.pushId != pl.pushId || prime.itemId != item.itemId ||
+                prime.path != uri || prime.seekMs != seekMs || prime.loop != loop) {
+                ctl.loadPaused(uri, seekMs, loop)
+            }
+            scope.launch { captureAndSendThumbnail(item) }
+            ctl.armSyncStart(localTarget, seekMs, loop)
+            logEvent("sync_schedule item=${item.itemId} play_at=$playAt local_target=$localTarget " +
+                "offset_ms=${clock.offsetMs} seek_ms=$seekMs loop=$loop")
+        }
+        awaitLocal(localTarget)
+        // Stop, replace, advance and reconnect all retire the owner under
+        // this monitor. The clock wait must never hold it.
+        synchronized(cacheGenerationLock) {
+            if (!current()) return
+            if (item.type == "image") ctl.showImage(uri, itemId = item.itemId) else ctl.play()
+            if (!current()) return
+            persistLastTask(pl.playlistId, index, seekMs)
             playState = "playing"
             MainActivity.instance?.hideIdle()
+            startTimeline(pl, item, syncSessionId, playAt, seekMs, loop)
+        }
+    }
+
+    private fun startTimeline(pl: Playlist, item: MediaItem, syncSessionId: String,
+                              playAt: Long, seekMs: Long, loop: Boolean) {
+        if (item.type == "image") {
             if (CarouselSyncPolicy.shouldOwnAutoAdvance(
                     itemCount = pl.items.size,
                     loopModeAll = pl.loopMode == LoopMode.ALL,
@@ -1690,31 +1777,6 @@ class PlayerService : Service() {
             }
             return
         }
-        // Reopening a primed source would tear down the single OEM decoder just
-        // before play_at. Only consume the exact paused load, once.
-        ctl.onVideoEnded = { onCurrentEnded() }
-        val loop = singleLoop(pl)
-        ctl.armLoopOverlay(if (loop) item.itemId else null)
-        if (prime == null || prime.owner !== ctl || !ctl.ownsLoad(prime.load) ||
-            prime.playlistId != pl.playlistId || prime.pushId != pl.pushId || prime.itemId != item.itemId ||
-            prime.path != uri || prime.seekMs != seekMs || prime.loop != loop) {
-            ctl.loadPaused(uri, seekMs, loop)
-        }
-        // §6.4: primary thumbnail trigger — one-shot per item, fired on load so a
-        // normally-playing video still yields a controller preview (the v1.14.7
-        // regression left it blank). Non-blocking: never delays the synced start.
-        scope.launch { captureAndSendThumbnail(item) }
-        val localTarget = clock.toLocal(playAt) // §8.2 fold master → local (once)
-        // §8.2: arm late-start compensation BEFORE the wait, so if prepareAsync
-        // finishes after play_at the backend seeks forward by its own lateness
-        // and this box lands on the same frame as peers that started on time.
-        ctl.armSyncStart(localTarget, seekMs, loop)
-        logEvent("sync_schedule item=${item.itemId} play_at=$playAt local_target=$localTarget " +
-            "offset_ms=${clock.offsetMs} seek_ms=$seekMs loop=$loop")
-        awaitLocal(localTarget)
-        ctl.play()
-        playState = "playing"
-        MainActivity.instance?.hideIdle()
         if (loop) {
             activeCarousel = null
             armLoopBoundarySync(
@@ -1821,24 +1883,21 @@ class PlayerService : Service() {
 
     /** §8.2: coarse-sleep, then tight-spin the last few ms for ±50–100ms sync. */
     private suspend fun awaitLocal(localTarget: Long) {
-        while (scope.isActive) {
+        val context = currentCoroutineContext()
+        while (true) {
+            context.ensureActive()
             val remaining = localTarget - System.currentTimeMillis()
-            if (remaining <= 0) break
-            if (remaining > 60) {
-                delay(minOf(remaining - 50, 50L).coerceAtLeast(1))
-            } else {
-                while (localTarget - System.currentTimeMillis() > 0) { /* spin */ }
-                break
-            }
+            if (remaining <= 0) return
+            if (remaining > 60) delay(minOf(remaining - 50, 50L))
         }
     }
 
     // --- §9.3 controls -----------------------------------------------
     private fun hPause(payload: Json.Obj) {
         if (!targetsMe(payload)) return
-        scheduledStart.getAndSet(null)?.cancel()
-        cancelLoopBoundarySync("pause")
         synchronized(cacheGenerationLock) {
+            retirePendingStart()
+            cancelLoopBoundarySync("pause")
             if (currentItem()?.type == "image" && playState != "paused") {
                 pausedDwellMs = dwellDeadlineMs?.let { (it - dwellNowMs()).coerceAtLeast(0L) }
                 pausedDwellItem = currentItem()?.itemId
@@ -2130,9 +2189,9 @@ class PlayerService : Service() {
      */
     private fun advance(delta: Int, explicit: Boolean = false): Unit = synchronized(cacheGenerationLock) {
         if (runtimeModeState.current != PlaybackMode.VISUAL || (!explicit && playState != "playing")) return
+        retirePendingStart()
         val pl = playlist ?: return
         if (pl.items.isEmpty()) return
-        cancelPrepare()
         cancelLoopBoundarySync("advance")
         activeCarousel = null  // explicit/local step leaves the shared epoch
         val oldItemId = pl.items.getOrNull(index)?.itemId
@@ -2282,16 +2341,11 @@ class PlayerService : Service() {
             readyFile?.let { downloader.touch(it) }
             val source = readyFile?.absolutePath ?: item.url
             index = nextIdx
-            persistLastTask(pl.playlistId, nextIdx, 0)
             logEvent(
                 "carousel_advance from=${epoch.itemId} to=${item.itemId} " +
                     "idx=$nextIdx play_at=$nextPlayAt duration_ms=$duration",
             )
-            scheduledStart.getAndSet(null)?.cancel()
-            val job = scope.launch {
-                scheduledStart(source, 0L, nextPlayAt, pl, item, epoch.sessionId)
-            }
-            scheduledStart.set(job)
+            scheduleStart(source, 0L, nextPlayAt, pl, item, epoch.sessionId)
         }
     }
 
@@ -2553,8 +2607,17 @@ class PlayerService : Service() {
     @Volatile private var transportGeneration = 0L
     private val startTransport: suspend (Long) -> Unit = ::selectAndStartTransport
 
+    private fun beginConnection(generation: Long): Boolean = synchronized(cacheGenerationLock) {
+        if (serviceDestroyed || !ownsTransportGeneration(transportGeneration, generation)) return false
+        retirePendingStart()
+        true
+    }
+
     private suspend fun rebuildTransport() = transportMutex.withLock {
-        val generation = ++transportGeneration
+        val generation = synchronized(cacheGenerationLock) {
+            retirePendingStart()
+            ++transportGeneration
+        }
         try { discovery?.stop() } catch (_: Exception) {}
         discovery = null
         try { link?.stop() } catch (_: Exception) {}
