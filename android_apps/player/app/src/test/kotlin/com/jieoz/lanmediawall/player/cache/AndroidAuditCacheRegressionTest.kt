@@ -1,0 +1,107 @@
+package com.jieoz.lanmediawall.player.cache
+
+import com.jieoz.lanmediawall.player.net.Json
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/** Baseline-compatible behaviour tests: no candidate-only API or source-text assertions. */
+class AndroidAuditCacheRegressionTest {
+    @get:Rule val temp = TemporaryFolder()
+    private val bytes = "verified-audio-content".toByteArray()
+    private fun sha(b: ByteArray) = MessageDigest.getInstance("SHA-256").digest(b)
+        .joinToString("") { "%02x".format(it) }
+    private fun item(id: String, url: String = "http://127.0.0.1:1/unreachable", hash: String? = sha(bytes), name: String = "$id.mp3") =
+        MediaItem(id, "audio", name, url, bytes.size.toLong(), hash, null, false, Json.Obj(emptyMap()))
+    private fun waitFor(check: () -> Boolean): Boolean {
+        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (System.nanoTime() < until) { if (check()) return true; Thread.sleep(10) }
+        return check()
+    }
+
+    @Test fun AND01_traversalNeverResolvesOutsideRoot() {
+        val d = Downloader(temp.newFolder("media"))
+        try {
+            val unsafe = item("../../files/logs/player", hash = null, name = "x.log")
+            val result = runCatching { d.localPath(unsafe) }
+            assertTrue("reject or contain traversal", result.isFailure || d.ownsPath(result.getOrThrow()))
+        } finally { d.stop() }
+    }
+
+    @Test fun AND01_symlinkCannotRestoreOutsideFile() {
+        val root = temp.newFolder("media")
+        val outside = temp.newFile("outside").apply { writeBytes(bytes) }
+        val d = Downloader(root)
+        try {
+            val song = item("song")
+            Files.createSymbolicLink(d.localPath(song).toPath(), outside.toPath())
+            assertEquals(0, d.restoreReadyFromDisk(listOf(song)))
+            assertNull(d.readyPath("song"))
+            assertArrayEquals(bytes, outside.readBytes())
+        } finally { d.stop() }
+    }
+
+    @Test fun AND03_liveReadyCorruptionRefetchesWithoutPrune() = repairLiveReady { f ->
+        f.writeBytes(bytes.copyOf().also { it[0] = 0 })
+        assertTrue(f.setLastModified(System.currentTimeMillis() - 60000))
+    }
+    @Test fun AND03_liveReadyDeletionRefetchesWithoutPrune() = repairLiveReady { assertTrue(it.delete()) }
+    @Test fun AND03_liveReadySizeChangeRefetchesWithoutPrune() = repairLiveReady { it.writeBytes(byteArrayOf(1)) }
+
+    private fun repairLiveReady(damage: (File) -> Unit) {
+        val server = MockWebServer()
+        server.start()
+        server.enqueue(MockResponse().setBody(okio.Buffer().write(bytes)))
+        val d = Downloader(temp.newFolder("media"), retryBaseDelayMs = 1, retryJitterMs = 0)
+        try {
+            val song = item("song", server.url("/song").toString())
+            val disk = d.localPath(song).apply { writeBytes(bytes) }
+            assertEquals(1, d.restoreReadyFromDisk(listOf(song)))
+            damage(disk)
+            d.prefetch(listOf(song))
+            assertTrue("live ready must be invalidated and downloaded again", waitFor {
+                d.readyPath("song")?.let { it.isFile && sha(it.readBytes()) == song.sha256 } == true
+            })
+            assertEquals(1, server.requestCount)
+        } finally { d.stop(); server.shutdown() }
+    }
+
+    @Test fun AND02_sameShaAliasesUseOnePhysicalDownload() {
+        val server = MockWebServer()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        server.setDispatcher(object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                entered.countDown()
+                release.await(3, TimeUnit.SECONDS)
+                return MockResponse().setBody(okio.Buffer().write(bytes))
+            }
+        })
+        server.start()
+        val d = Downloader(temp.newFolder("media"), retryBaseDelayMs = 1, retryJitterMs = 0)
+        try {
+            val a = item("alias-a", server.url("/a").toString())
+            val b = item("alias-b", server.url("/b").toString())
+            d.prefetch(listOf(a, b))
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            Thread.sleep(200) // first response remains latched; no second physical request is allowed
+            val during = server.requestCount
+            release.countDown()
+            assertTrue(waitFor { d.isReady(a.itemId) && d.isReady(b.itemId) })
+            assertEquals("same blob single flight", 1, during)
+            assertEquals(1, server.requestCount)
+            assertArrayEquals(bytes, d.readyPath(b.itemId)!!.readBytes())
+            assertFalse(File(d.localPath(a).path + ".part").exists())
+        } finally { release.countDown(); d.stop(); server.shutdown() }
+    }
+}
