@@ -74,9 +74,36 @@ def test_bundled_mpv_prime_seek_play_stop(tmp_path):
         wav.writeframes(b'\x00\x00' * (44100 * 8))
     pipe = r'\\.\pipe\lmw-mpv-test-' + uuid.uuid4().hex
     ctl = MpvController(pipe)
-    proc = subprocess.Popen([str(exe), '--no-config', '--idle=yes', '--no-terminal',
-                             '--ao=null', '--vo=null', '--input-ipc-server=' + pipe],
-                            cwd=tmp_path, stdin=subprocess.DEVNULL)
+    from mpv_controller import mpv_launch_args
+    import hashlib
+    print('runtime',hashlib.sha256(exe.read_bytes()).hexdigest())
+    def probe(label,args):
+        log = tmp_path / (label+'.log')
+        out = tmp_path / (label+'.txt')
+        ctl2 = MpvController(pipe, connect_timeout=3)
+        with out.open('wb') as stream:
+            child = subprocess.Popen([str(exe),*args,'--log-file='+str(log)],cwd=tmp_path,stdin=subprocess.DEVNULL,stdout=stream,stderr=stream)
+            try:
+                ctl2.connect()
+                print(label, 'connected', ctl2.get_property('mpv-version'))
+            except Exception as exc:
+                print(label, 'status',child.poll(),str(exc))
+            finally:
+                ctl2.close()
+                if child.poll() is None:child.terminate()
+                child.wait(timeout=5)
+        for path in [out,log]:
+            if path.is_file():
+                txt=path.read_text(errors='replace')
+                print(label,path.suffix,len(txt),txt[-1300:])
+    ipc='--input-ipc-server='+pipe
+    original=['--no-config','--idle=yes','--no-terminal','--ao=null','--vo=null',ipc]
+    probe('original',original)
+    probe('player',mpv_launch_args(pipe))
+    probe('minimal',['--no-config','--idle=yes',ipc])
+    probe('short',[*original[:-1],'--input-ipc-server='+pipe.split('\\')[-1]])
+    probe('player-null',mpv_launch_args(pipe,extra=['--vo=null','--ao=null','--force-window=no']))
+    proc = subprocess.Popen([str(exe),*original],cwd=tmp_path, stdin=subprocess.DEVNULL)
     try:
         ctl.connect()
         ctl.play_paused(str(clip), seek_ms=1000)
