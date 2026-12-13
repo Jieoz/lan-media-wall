@@ -301,6 +301,13 @@ class P2pServer(
         return sendOn(conn, type, payload, to)
     }
 
+    override fun replySender(): (String, Json) -> String? {
+        val owner = controllerLease.currentOwner()
+        return { type, payload ->
+            if (owner == null || !isCurrent(owner)) null else sendOn(owner.value, type, payload)
+        }
+    }
+
     private fun sendOn(conn: Conn, type: String, payload: Json, to: String = "broker"): String? {
         if (conn.socket.isClosed) return null
         val env = buildOutbound(type, payload, to)
