@@ -322,6 +322,30 @@ class WallState extends ChangeNotifier {
   void debugIngestWall(WallSnapshot snap) => _onWall(snap);
 
   @visibleForTesting
+  void debugAttachLinks({required EnvelopeCodec codec, required BrokerClient broker,
+    required Discovery discovery, required P2pCoordinator p2p}) {
+    _codec = codec;
+    _broker = broker;
+    _discovery = discovery;
+    _p2p = p2p;
+    _linksReady = true;
+    _inited = true;
+    _p2p.onPeers = _onP2pPeers;
+    _p2p.onPeerState = _onPeerState;
+    _p2p.onPeerIdentified = _onPeerIdentified;
+    _p2p.onConfigPatchResult = _onConfigPatchResult;
+    _broker.onConfigPatchResult = _onConfigPatchResult;
+    _discovery.onDevices = _onDiscovered;
+    // Baseline init() wires these same existing handlers directly. NO source
+    // ownership guards, reachability fixes or routing changes enter this seam.
+    _broker.onWall = _onWall;
+    _p2p.onWall = _onWall;
+  }
+
+  @visibleForTesting
+  void debugIngestDiscovered(List<AnnounceInfo> devices) => _onDiscovered(devices);
+
+  @visibleForTesting
   void debugClearPushJob(Iterable<String> deviceIds) =>
       _clearPushJob(deviceIds);
 
