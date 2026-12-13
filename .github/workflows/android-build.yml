@@ -200,6 +200,12 @@ jobs:
           keyPassword=$ANDROID_KEY_PASSWORD
           EOF
 
+      - name: Run Android JVM unit tests
+        if: steps.detect.outputs.present == 'true'
+        working-directory: android_apps/player
+        shell: bash
+        run: ./gradlew --no-daemon testDebugUnitTest
+
       - name: Build API19-compatible daemon asset before APK
         if: steps.detect.outputs.present == 'true'
         shell: bash
@@ -217,12 +223,6 @@ jobs:
           mkdir -p android_apps/player/app/src/main/assets
           cp scripts/lmw_root_daemon android_apps/player/app/src/main/assets/lmw_root_daemon
           cmp scripts/lmw_root_daemon android_apps/player/app/src/main/assets/lmw_root_daemon
-
-      - name: Run Android JVM unit tests
-        if: steps.detect.outputs.present == 'true'
-        working-directory: android_apps/player
-        shell: bash
-        run: ./gradlew --no-daemon testDebugUnitTest
 
       - name: Build release APK
         if: steps.detect.outputs.present == 'true'
