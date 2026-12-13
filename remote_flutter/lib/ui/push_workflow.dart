@@ -4,7 +4,6 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../net/media_upload.dart';
-import '../protocol/envelope.dart';
 import '../protocol/messages.dart';
 import '../state/playlist_draft.dart';
 import '../state/wall_state.dart';
@@ -80,13 +79,12 @@ Future<void> showPushToDeviceDialog(
   }
   var uploading = false;
   var uploadHint = '';
+  String? dispatchError;
   var mode = PushMode.replace;
   final name = device.deviceName.isEmpty ? device.deviceId : device.deviceName;
-  final groupId = active?.groupId.isNotEmpty == true
-      ? active!.groupId
-      : device.status?.groupId ?? '';
 
   void submit(PushPlayback playback, StateSetter setLocal) async {
+    if (dispatchError != null) setLocal(() => dispatchError = null);
     // 二次确认：概述目标/条目/替换或追加/缓存/是否起播。
     final confirmed = await showDialog<bool>(
       context: context,
@@ -108,36 +106,25 @@ Future<void> showPushToDeviceDialog(
         ],
       ),
     );
-    if (confirmed != true) return;
+    if (confirmed != true || !context.mounted) return;
     try {
-      final pid = draft.playlistId ??
-          'pl-${device.deviceId}-${uuid4().substring(0, 6)}';
-      // 单播：playlist（+ cache_prefetch）全锁这一台，保留精确 device_id 路由。
-      state.sendPlaylist(
-        playlistId: pid,
-        groupId: groupId,
-        sync: false,
+      state.pushToDevice(
+        deviceId: device.deviceId,
+        draftPlaylistId: draft.playlistId,
+        playAfterCache: playback == PushPlayback.playAfterCache,
         loopMode: draft.loopMode,
         items: draft.items,
         mode: mode.wire,
-        deviceId: device.deviceId,
       );
-      state.cachePrefetch(draft.items, deviceId: device.deviceId);
-      // 仅「缓存完成后播放」才走栅栏 prepare（等缓存就绪统一起播）。
-      if (playback == PushPlayback.playAfterCache) {
-        state.prepareWithBarrier(
-          playlistId: pid,
-          groupId: groupId,
-          deviceId: device.deviceId,
-        );
-      }
-      if (context.mounted) Navigator.of(context).pop();
+      Navigator.of(context).pop();
       _toast(
           context,
           sentAwaitingAck(
               '向「$name」${playback.actionLabel}（${draft.length} 项）'));
+    } on StateError catch (e) {
+      setLocal(() => dispatchError = e.message);
     } catch (e) {
-      _toast(context, '推送失败: $e');
+      setLocal(() => dispatchError = '推送失败: $e');
     }
   }
 
@@ -192,7 +179,11 @@ Future<void> showPushToDeviceDialog(
         return PopScope(
           canPop: !uploading,
           child: AlertDialog(
-            title: Text('推送内容 → $name'),
+            title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('推送内容 → $name'),
+              if (dispatchError != null)
+                Text(dispatchError!, style: TextStyle(color: Theme.of(ctx).colorScheme.error)),
+            ]),
             content: SizedBox(
               width: 460,
               child: SingleChildScrollView(

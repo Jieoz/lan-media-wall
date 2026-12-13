@@ -104,11 +104,12 @@ class MediaItem {
 
 class ActivePlaylist {
   final String playlistId;
+  final String? pushId;
   final String groupId;
   final bool sync;
   final LoopMode loopMode;
   final List<MediaItem> items;
-  const ActivePlaylist({required this.playlistId, required this.groupId,
+  const ActivePlaylist({required this.playlistId, this.pushId, required this.groupId,
     required this.sync, required this.loopMode, required this.items});
 
   /// Legacy accessor retained for callers that still think in booleans.
@@ -118,6 +119,7 @@ class ActivePlaylist {
     if (m == null) return null;
     return ActivePlaylist(
       playlistId: _asStr(m['playlist_id']), groupId: _asStr(m['group_id']),
+      pushId: m.containsKey('push_id') ? _asStr(m['push_id']) : null,
       sync: _asBool(m['sync'], true),
       loopMode: LoopModeCodec.resolve(m), // §6.3 single fold point
       items: ((m['items'] as List?) ?? const []).whereType<Map>()
@@ -941,7 +943,10 @@ class Commands {
         'group_id': groupId,
         'start_index': startIndex,
         'seek_ms': seekMs,
-        if (prepareId != null && prepareId.isNotEmpty) 'prepare_id': prepareId,
+        if (prepareId != null && prepareId.isNotEmpty) ...{
+          'prepare_id': prepareId,
+          'sync_session_id': prepareId,
+        },
         if (pushId != null && pushId.isNotEmpty) 'push_id': pushId,
         if (prefetch) 'prefetch': true,
         if (barrierTimeoutMs != null) 'barrier_timeout_ms': barrierTimeoutMs,
