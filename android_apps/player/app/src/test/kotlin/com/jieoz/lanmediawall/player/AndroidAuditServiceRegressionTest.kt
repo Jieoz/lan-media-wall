@@ -119,6 +119,8 @@ class AndroidAuditServiceRegressionTest {
         override fun detachSurface() {}
         override fun loadPaused(uri: String, seekMs: Long, loop: Boolean) { sources.add(uri); error = null; playing = false }
         override fun loadAndPlay(uri: String, seekMs: Long, loop: Boolean) { sources.add(uri); error = null; playing = true }
+        var onArm: (() -> Unit)? = null
+        override fun armSyncStart(localTargetWallMs: Long, baseSeekMs: Long, loop: Boolean) { onArm?.invoke() }
         override fun play() { plays++; playing = true }
         override fun pause() {}
         override fun stop() {}
@@ -202,6 +204,364 @@ class AndroidAuditServiceRegressionTest {
         val env = Envelope.Parsed(1, "prepare", "msg-$id", 1L, "broker", "player", "", payload, payload)
         call(s, "onBrokerMessage", "prepare", payload, env, 0L)
         return payload
+    }
+
+    // Round 2 exercises the same service dispatcher, media store, cache and scheduler on both trees.
+    private fun withPlayer(check: suspend TestScope.(PlayerService, Backend, Link) -> Unit) = runTest {
+        val (s, settings, link) = fixture(this)
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            settings.cacheMaxBytes = 0L
+            settings.groupId = "g"
+            val backend = Backend()
+            controller(backend)
+            check(s, backend, link)
+        } finally { Dispatchers.resetMain(); close(s) }
+    }
+
+    private fun PlayerService.receive(type: String, payload: Json.Obj = jsonObj {},
+                                      generation: Long = get(this, "transportGeneration") as Long) {
+        val id = "msg-$type-${payload["prepare_id"].asString()}"
+        val env = Envelope.Parsed(1, type, id, 1L, "broker", "player", "", payload, payload)
+        call(this, "onBrokerMessage", type, payload, env, generation)
+    }
+
+    private fun PlayerService.store() = get(this, "mediaStore") as MediaStore
+    private fun PlayerService.downloads() = get(this, "downloader") as Downloader
+
+    private fun PlayerService.adopt(pid: String = "p", sync: Boolean = true) {
+        val payload = jsonObj {
+            put("playlist_id", pid); put("push_id", "push-$pid"); put("sync", sync); put("loop_mode", "none")
+            put("items", jsonArr(listOf("first", "second").map { name -> jsonObj {
+                put("item_id", "$pid-$name"); put("type", "video"); put("size", 4); put("url", "unused")
+            } }))
+        }
+        Playlist.fromJson(payload)!!.items.forEach { downloads().localPath(it).writeText("data") }
+        receive("playlist", payload)
+    }
+
+    private fun command(session: String? = "s", prepare: Boolean = false, pid: String = "p",
+                        index: Int = 0, at: Long = 0L, barrier: Boolean = false) = jsonObj {
+        put("playlist_id", pid); put("push_id", "push-$pid"); put("group_id", "g")
+        put("start_index", index); put("seek_ms", 321L)
+        if (session != null) put("sync_session_id", session)
+        if (prepare) {
+            if (session != null) put("prepare_id", session)
+            put("prefetch", barrier); put("barrier_timeout_ms", 3000L)
+        } else put("play_at", at)
+    }
+
+    private fun TestScope.prepare(s: PlayerService, session: String = "s") {
+        s.receive("prepare", command(session, prepare = true))
+        runCurrent()
+        val reply = (get(s, "link") as Link).sent.last { it.first == "ready" }.second
+        assertEquals(session, reply["prepare_id"].asString())
+        assertEquals(true, reply["ready"].asBoolOrNull())
+    }
+
+    private suspend fun PlayerService.reconnect(): Link {
+        val replacement = Link()
+        val select: suspend (Long) -> Unit = { set(this, "link", replacement) }
+        set(this, "startTransport", select)
+        invokeSuspend(this, "rebuildTransport")
+        assertSame(replacement, get(this, "link"))
+        return replacement
+    }
+
+    @Test fun wallR2_barrierFetchesBothSidesAndPrimesOnlyStartIndex() = withPlayer { s, backend, link ->
+        val server = okhttp3.mockwebserver.MockWebServer()
+        // Downloader stripes blob locks. Only one request must enter before we release the server.
+        val requested = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        server.setDispatcher(object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): okhttp3.mockwebserver.MockResponse {
+                requested.countDown()
+                release.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                return okhttp3.mockwebserver.MockResponse().setBody("data")
+            }
+        })
+        server.start()
+        try {
+            val sha = java.security.MessageDigest.getInstance("SHA-256").digest("data".toByteArray())
+                .joinToString("") { "%02x".format(it) }
+            val pl = Playlist.fromJson(Json.parse("""{"playlist_id":"p","push_id":"push-p","items":[
+                {"item_id":"head","type":"video","url":"${server.url("/head")}","size":4},
+                {"item_id":"start","type":"video","url":"unused","size":4},
+                {"item_id":"tail","type":"video","url":"${server.url("/tail")}","size":4,"sha256":"$sha"}]}"""))!!
+            // Restore via the real persisted definition. No earlier playlist push can warm this batch.
+            s.store().storePlaylist(pl)
+            val d = s.downloads()
+            val start = d.localPath(pl.items[1]).apply { writeText("data") }
+            d.localPath(pl.items.last()).apply {
+                writeText("oops") // correct length, wrong sha
+                assertTrue(setLastModified(System.currentTimeMillis() - 60000L))
+            }
+            s.receive("prepare", command(prepare = true, index = 1, barrier = true))
+            runCurrent()
+            assertTrue("ready escaped before other items were verified", link.sent.isEmpty())
+            assertTrue("no prefetch started", requested.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            release.countDown()
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (pl.items.any { !d.isReady(it.itemId) } && System.nanoTime() < deadline) Thread.sleep(5)
+            assertTrue("incomplete cache ${d.cacheStatus()}", pl.items.all { d.isReady(it.itemId) })
+            assertEquals("data", d.readyPath("head")!!.readText())
+            assertEquals("data", d.readyPath("tail")!!.readText())
+            assertEquals(2, server.requestCount)
+            advanceUntilIdle()
+            assertEquals(true, link.sent.single { it.first == "ready" }.second["ready"].asBoolOrNull())
+            assertEquals(true, link.sent.single { it.first == "ack" }.second["ok"].asBoolOrNull())
+            assertEquals(listOf(start.absolutePath), backend.sources)
+        } finally { release.countDown(); server.shutdown() }
+    }
+
+    @Test fun wallR2_imageBarrierRejectsUnavailableLaterItem() = withPlayer { s, backend, link ->
+        val server = okhttp3.mockwebserver.MockWebServer()
+        server.start()
+        try {
+            server.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(404))
+            val pl = Playlist.fromJson(Json.parse("""{"playlist_id":"p","push_id":"push-p","items":[
+                {"item_id":"start","type":"image","url":"unused","size":4},
+                {"item_id":"tail","type":"video","url":"${server.url("/missing")}","size":4}]}"""))!!
+            s.store().storePlaylist(pl)
+            s.downloads().localPath(pl.items.first()).writeText("data")
+            s.receive("prepare", command(prepare = true, barrier = true))
+            advanceUntilIdle()
+            assertEquals(false, link.sent.single { it.first == "ready" }.second["ready"].asBoolOrNull())
+            assertEquals(false, link.sent.single { it.first == "ack" }.second["ok"].asBoolOrNull())
+            assertTrue(backend.sources.isEmpty())
+            prepare(s, "without-barrier") // ordinary image prepare still needs only the start item
+        } finally { server.shutdown() }
+    }
+
+    @Test fun wallR2_barrierRechecksTailAfterDecoderWait() = withPlayer { s, backend, link ->
+        backend.decoderState = "preparing"
+        s.adopt(); runCurrent(); link.sent.clear()
+        s.receive("prepare", command(prepare = true, barrier = true)); runCurrent()
+        assertTrue(link.sent.isEmpty())
+        assertEquals(1, backend.sources.size)
+        s.downloads().readyPath("p-second")!!.writeText("x")
+        backend.decoderState = "ready"
+        advanceUntilIdle()
+        assertEquals(false, link.sent.single { it.first == "ready" }.second["ready"].asBoolOrNull())
+        assertEquals(false, link.sent.single { it.first == "ack" }.second["ok"].asBoolOrNull())
+        s.receive("play_at", command()); runCurrent()
+        assertEquals(0, backend.plays)
+    }
+
+    @Test fun wallR2_earlyPlayCannotCancelDecoderWait() = withPlayer { s, backend, link ->
+        backend.decoderState = "preparing"
+        s.adopt(); runCurrent(); link.sent.clear()
+        s.receive("prepare", command(prepare = true)); runCurrent()
+        assertEquals(1, backend.sources.size)
+        assertTrue(link.sent.isEmpty())
+        s.receive("play_at", command()); runCurrent()
+        assertEquals("play_at bypassed readiness", 0, backend.plays)
+        backend.decoderState = "ready"; advanceUntilIdle()
+        assertEquals(true, link.sent.single { it.first == "ready" }.second["ready"].asBoolOrNull())
+        s.receive("play_at", command()); runCurrent()
+        assertEquals(1, backend.plays)
+        assertEquals(1, backend.sources.size)
+    }
+
+    @Test fun wallR2_repeatedPlayCannotReuseConsumedSession() = withPlayer { s, backend, _ ->
+        s.adopt(); prepare(s)
+        s.receive("play_at", command()); runCurrent()
+        assertEquals(1, backend.plays)
+        s.receive("play_at", command()); runCurrent()
+        assertEquals("one prepare allowed two starts", 1, backend.plays)
+        assertEquals(1, backend.sources.size)
+    }
+
+    @Test fun wallR2_sameTransportNewWelcomeRetiresPriorHandshake() = withPlayer { s, backend, link ->
+        s.receive("welcome"); s.adopt(); prepare(s)
+        // BrokerClient reopens its socket in place, without a settings rebuild.
+        s.receive("welcome"); s.receive("play_at", command()); runCurrent()
+        assertSame(link, get(s, "link"))
+        assertEquals("reconnected link kept stale prepare", 0, backend.plays)
+        prepare(s, "fresh")
+        s.receive("play_at", command("fresh")); runCurrent()
+        assertEquals(1, backend.plays)
+    }
+
+    @Test fun wallR2_oldSessionCannotConsumeNewPrimeOrMoveLastTask() = withPlayer { s, backend, _ ->
+        s.adopt(); prepare(s, "old"); prepare(s, "new")
+        val before = s.store().getLastTask()
+        s.receive("play_at", command("old")); runCurrent()
+        assertEquals("old session consumed the new prime", 0, backend.plays)
+        assertEquals(before, s.store().getLastTask())
+        s.receive("play_at", command("new")); runCurrent()
+        assertEquals(1, backend.plays)
+        assertEquals(2, backend.sources.size)
+        assertEquals(321L, s.store().getLastTask()!!.seekMs)
+    }
+
+    @Test fun wallR2_prepareOnlyP2pIdentityRejectsWrongSession() = withPlayer { s, backend, _ ->
+        s.adopt()
+        s.receive("prepare", Json.Obj(command(prepare = true).entries - "sync_session_id")); runCurrent()
+        s.receive("play_at", command("wrong")); runCurrent()
+        assertEquals(0, backend.plays)
+        s.receive("play_at", command()); runCurrent()
+        assertEquals(1, backend.plays)
+        assertEquals(1, backend.sources.size)
+    }
+
+    @Test fun wallR2_wrongPushOrIndexLeavesAcceptedStartIntact() = withPlayer { s, backend, _ ->
+        s.adopt(); prepare(s)
+        val before = s.store().getLastTask()
+        s.receive("play_at", Json.Obj(command().entries + ("push_id" to Json.Str("old-push")))); runCurrent()
+        s.receive("play_at", command(index = 1)); runCurrent()
+        assertEquals(0, backend.plays)
+        assertEquals(before, s.store().getLastTask())
+        s.receive("play_at", command()); runCurrent()
+        assertEquals(1, backend.plays)
+        assertEquals(1, backend.sources.size)
+    }
+
+    @Test fun wallR2_legacyPrepareIdAcceptsOneUnlabelledPlay() = withPlayer { s, backend, _ ->
+        s.adopt()
+        s.receive("prepare", Json.Obj(command(prepare = true).entries - "sync_session_id")); runCurrent()
+        s.receive("play_at", command(null)); runCurrent()
+        assertEquals("pre-session-id protocol must still start", 1, backend.plays)
+        s.receive("play_at", command(null)); runCurrent()
+        assertEquals("legacy prepare already consumed", 1, backend.plays)
+    }
+
+    @Test fun wallR2_legacyPlayRequiresLiveLegacyPrepare() = withPlayer { s, backend, _ ->
+        s.adopt()
+        s.receive("prepare", command(null, prepare = true)); runCurrent()
+        s.receive("play_at", command(null)); runCurrent()
+        assertEquals(1, backend.plays)
+        s.receive("stop"); s.receive("play_at", command(null)); runCurrent()
+        assertEquals("legacy frame outlived stop", 1, backend.plays)
+        assertNull(s.store().getLastTask())
+        assertEquals("idle", s.debugPlayState())
+    }
+
+    @Test fun wallR2_directIndependentPlayWorksButCannotReplayAfterStop() = withPlayer { s, backend, _ ->
+        s.adopt(sync = false); runCurrent()
+        s.receive("play_at", command("direct")); runCurrent()
+        assertEquals("sync=false needs no prepare", 1, backend.plays)
+        s.receive("stop"); s.receive("play_at", command("direct")); runCurrent()
+        assertEquals(1, backend.plays)
+        assertNull(s.store().getLastTask())
+        s.adopt("fresh", sync = false); runCurrent()
+        s.receive("play_at", command(null, pid = "fresh")); runCurrent()
+        assertEquals("legacy direct start on fresh push", 2, backend.plays)
+    }
+
+    @Test fun wallR2_stopRetiresUnconsumedReady() = withPlayer { s, backend, _ ->
+        s.adopt(); prepare(s)
+        s.receive("stop"); s.receive("play_at", command()); runCurrent()
+        assertNull("stale play_at restored stopped task", s.store().getLastTask())
+        assertEquals(0, backend.plays)
+        assertEquals("idle", s.debugPlayState())
+        prepare(s, "fresh")
+        s.receive("play_at", command("fresh")); runCurrent()
+        assertEquals(1, backend.plays)
+    }
+
+    @Test fun wallR2_replacementCannotBeUndoneFromRecentPlaylists() = withPlayer { s, backend, _ ->
+        s.adopt(); prepare(s); s.adopt("replacement"); runCurrent()
+        assertNotNull(s.store().loadPlaylist("p"))
+        val before = s.store().getLastTask()
+        s.receive("play_at", command()); runCurrent()
+        assertEquals(before, s.store().getLastTask())
+        assertEquals("replacement-first", s.currentItemForDebug()?.itemId)
+        assertEquals(0, backend.plays)
+    }
+
+    @Test fun wallR2_clearRetiresHistoricalPlayAt() = withPlayer { s, backend, _ ->
+        s.adopt(); prepare(s); s.adopt("replacement"); runCurrent()
+        s.receive("playlist", jsonObj { put("playlist_id", "replacement"); put("items", Json.Arr(emptyList())) })
+        assertNotNull(s.store().loadPlaylist("p"))
+        assertNull(s.currentItemForDebug())
+        s.receive("play_at", command()); runCurrent()
+        assertNull("cleared wall was resurrected from disk", s.store().getLastTask())
+        assertNull(s.currentItemForDebug())
+        assertEquals(0, backend.plays)
+    }
+
+    @Test fun wallR2_nextRetiresUnconsumedReady() = withPlayer { s, backend, _ ->
+        s.adopt(); prepare(s); s.receive("next"); runCurrent()
+        assertEquals("p-second", s.currentItemForDebug()?.itemId)
+        val afterNext = s.store().getLastTask()
+        s.receive("play_at", command()); runCurrent()
+        assertEquals(afterNext, s.store().getLastTask())
+        assertEquals("p-second", s.currentItemForDebug()?.itemId)
+        assertEquals(0, backend.plays)
+    }
+
+    @Test fun wallR2_nextCancelsQueuedStart() = withPlayer { s, backend, _ ->
+        s.adopt(); prepare(s)
+        s.receive("play_at", command()); s.receive("next"); runCurrent()
+        assertEquals(0, backend.plays)
+        assertEquals("p-second", s.currentItemForDebug()?.itemId)
+        assertEquals(1, s.store().getLastTask()!!.index)
+        assertEquals(s.downloads().readyPath("p-second")!!.absolutePath, backend.sources.last())
+    }
+
+    @Test fun wallR2_stopAtFinalWaitCannotRestartDecoder() = withPlayer { s, backend, _ ->
+        s.adopt(); prepare(s)
+        var armed = false
+        // The actual scheduled job is running. Cancel synchronously at the last backend call
+        // before awaitLocal, with no delay/suspension left to deliver cancellation.
+        backend.onArm = { armed = true; s.receive("stop") }
+        s.receive("play_at", command(at = System.currentTimeMillis() + 40)); runCurrent()
+        assertTrue("scheduled job was never armed", armed)
+        assertEquals("cancelled job started the decoder", 0, backend.plays)
+        assertEquals("idle", s.debugPlayState())
+        assertNull(s.store().getLastTask())
+    }
+
+    @Test fun wallR2_reconnectRetiresReadyAndRejectsOldCallback() = withPlayer { s, backend, _ ->
+        s.adopt(); prepare(s); s.reconnect()
+        val before = s.store().getLastTask()
+        s.receive("play_at", command()); runCurrent()
+        assertEquals("successor accepted old ready", 0, backend.plays)
+        assertEquals(before, s.store().getLastTask())
+        prepare(s, "fresh")
+        s.receive("play_at", command("fresh"), generation = 0L); runCurrent()
+        assertEquals("old callback entered a replacement transport", 0, backend.plays)
+        s.receive("play_at", command("fresh")); runCurrent()
+        assertEquals(1, backend.plays)
+    }
+
+    @Test fun wallR2_reconnectCancelsArmedStartBeforePersistence() = withPlayer { s, backend, _ ->
+        s.adopt(); prepare(s)
+        val before = s.store().getLastTask()
+        var armed = false
+        backend.onArm = { armed = true }
+        s.receive("play_at", command(at = System.currentTimeMillis() + 60000)); runCurrent()
+        assertTrue(armed)
+        val job = (get(s, "scheduledStart") as java.util.concurrent.atomic.AtomicReference<*>).get() as kotlinx.coroutines.Job
+        try {
+            s.reconnect()
+            assertEquals("cancelled start overwrote the resumable task", before, s.store().getLastTask())
+            assertTrue("rebuild left a start pending", job.isCancelled)
+            assertEquals(0, backend.plays)
+        } finally { job.cancel() } // Bound even the broken baseline, whose target clock is real.
+    }
+
+    @Test fun wallR2_rebuildCannotRoutePendingReplyToSuccessor() = withPlayer { s, backend, old ->
+        backend.decoderState = "preparing"
+        s.adopt(); runCurrent(); old.sent.clear()
+        s.receive("prepare", command(prepare = true)); runCurrent()
+        assertEquals(1, backend.sources.size)
+        assertTrue(old.sent.isEmpty())
+        val replacement = s.reconnect()
+        backend.decoderState = "ready"; advanceUntilIdle()
+        assertTrue("late ready or ack leaked across rebuild", replacement.sent.isEmpty())
+        assertTrue(old.sent.isEmpty())
+        prepare(s, "fresh")
+        assertEquals("msg-prepare-fresh", replacement.sent.single { it.first == "ack" }.second["ack_of"].asString())
+    }
+
+    @Test fun wallR2_reconnectDiscardsParkedPrepare() = withPlayer { s, backend, _ ->
+        s.receive("prepare", command(prepare = true)); runCurrent()
+        val replacement = s.reconnect()
+        s.adopt(); advanceUntilIdle()
+        assertTrue("old prepare was adopted by the new connection", backend.sources.isEmpty())
+        assertFalse(replacement.sent.any { it.first == "ready" || it.second["ack_of"].asString() == "msg-prepare-s" })
     }
 
     @Test fun wallOpt_cachedVideoWaitsForDecoderAndPlayAtReusesPrime() = runTest {

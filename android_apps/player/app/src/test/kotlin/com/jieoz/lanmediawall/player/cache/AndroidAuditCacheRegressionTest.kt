@@ -29,6 +29,52 @@ class AndroidAuditCacheRegressionTest {
         return check()
     }
 
+    @Test fun wallR2_completeHttpBodyCannotOverrideDeclaredSizeWithoutSha() =
+        rejectWrongSize(resume = false)
+
+    @Test fun wallR2_resumedBodyCannotPublishMoreThanDeclaredSize() =
+        rejectWrongSize(resume = true)
+
+    private fun rejectWrongSize(resume: Boolean) {
+        val server = MockWebServer()
+        server.start()
+        val d = Downloader(temp.newFolder("media"), maxRetryAttempts = 0)
+        try {
+            val song = item("song", server.url("/file").toString(), hash = null)
+            val target = d.localPath(song)
+            val part = File(target.path + ".part")
+            // HTTP is internally consistent. Only the playlist says these bytes are wrong.
+            val wrong = if (resume) bytes + byteArrayOf(0) else bytes.copyOf(bytes.size - 1)
+            val prefix = if (resume) 3 else 0
+            if (resume) part.writeBytes(wrong.copyOf(prefix)) else target.writeText("old")
+            server.enqueue(MockResponse().apply {
+                if (resume) {
+                    setResponseCode(206)
+                    setHeader("Content-Range", "bytes $prefix-${wrong.lastIndex}/${wrong.size}")
+                }
+                setBody(okio.Buffer().write(wrong.copyOfRange(prefix, wrong.size)))
+                setHeader("Content-Length", (wrong.size - prefix).toString())
+            })
+            d.prefetch(listOf(song))
+            assertTrue("worker did not finish", waitFor {
+                d.isReady("song") || d.cacheStatus()["song"]?.startsWith("error:") == true
+            })
+            val request = checkNotNull(server.takeRequest(1, TimeUnit.SECONDS))
+            assertEquals(if (resume) "bytes=$prefix-" else null, request.getHeader("Range"))
+            assertNull("wrong-length object was published", d.readyPath("song"))
+            assertEquals("error:size-mismatch", d.cacheStatus()["song"])
+            if (resume) assertFalse(target.exists()) else assertEquals("old", target.readText())
+            assertFalse("invalid content must not seed a Range request", part.exists())
+
+            server.enqueue(MockResponse().setBody(okio.Buffer().write(bytes)))
+            d.prefetchForeground(song)
+            assertTrue("corrected transfer could not recover", waitFor { d.isReady("song") })
+            assertNull(checkNotNull(server.takeRequest(1, TimeUnit.SECONDS)).getHeader("Range"))
+            assertArrayEquals(bytes, target.readBytes())
+            assertFalse(part.exists())
+        } finally { d.stop(); server.shutdown() }
+    }
+
     @Test fun wallOpt_repeatedPrefetchPromotesRealDeferredWorker() {
         val server = MockWebServer()
         server.start()
