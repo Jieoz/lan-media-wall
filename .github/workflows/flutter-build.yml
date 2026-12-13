@@ -49,8 +49,8 @@ jobs:
           mkdir -p ../test-receipts
           flutter test --machine | tee ../test-receipts/flutter.jsonl
 
-      - name: Validate Flutter actual test counts
-        run: python3 scripts/check_test_report.py flutter test-receipts/flutter.jsonl --output test-receipts/flutter-summary.json
+      - name: Validate Flutter test identities and counts
+        run: python3 scripts/check_test_report.py flutter test-receipts/flutter.jsonl --expected-ids scripts/tests/expected-ids/flutter.ids --output test-receipts/flutter-summary.json
 
       - name: Upload Flutter test receipts
         if: always()

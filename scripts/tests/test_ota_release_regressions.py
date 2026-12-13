@@ -276,6 +276,26 @@ def test_windows_verify_checks_name_and_requires_strict_uptime_progress():
     assert 'if not "%AFTER_VN%"=="%TARGET_VN%" set "OK=0"' in bat
 
 
+def test_windows_verify_guards_both_snapshots_before_using_them():
+    bat = (ROOT/'scripts/qzx_verify_update.bat').read_text()
+    assert bat.count('shell dumpsys package') == 1, 'read code and name once per phase through a shared parser'
+    assert bat.index('call :read_pm_version BEFORE') < bat.index(' push ') < bat.index('call :read_pm_version AFTER')
+    assert bat.index('call :read_pm_version AFTER') < bat.index('if not "%AFTER_VN%"')
+    assert 'if errorlevel 1 goto invalid_version' in bat
+    for field in ('versionCode', 'versionName'):
+        assert rf"[regex]::Matches($dump,'\b{field}\b').Count -ne 1" in bat
+
+
+def test_windows_verify_runs_real_cmd_in_ota_job():
+    import yaml
+    job = yaml.safe_load((ROOT/'.github/workflows/android-build.yml').read_text())['jobs']['ota-detector']
+    assert job['runs-on'].startswith('windows-')
+    fixture = 'scripts/tests/test_qzx_verify_update_cmd.ps1'
+    assert (ROOT / fixture).is_file()
+    step, = [s for s in job['steps'] if s.get('run', '').strip() == './' + fixture]
+    assert step['shell'] == 'powershell' and not step.get('continue-on-error') and not step.get('if')
+
+
 @pytest.mark.parametrize('installed_code,installed_name,expected', [
     ('42', '1.2.3', 1),
     ('', '1.2.3', 1),

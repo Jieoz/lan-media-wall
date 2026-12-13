@@ -1,0 +1,455 @@
+test/apk_manifest_test.dart::reads package, versionCode and literal versionName from binary AXML
+test/apk_manifest_test.dart::rejects a non-player APK before upload
+test/apk_manifest_test.dart::rejects malformed binary XML
+test/auth_mode_test.dart::AuthMode 解析与线格式 (§13) parse 识别三档，未知/空 → open
+test/auth_mode_test.dart::AuthMode 解析与线格式 (§13) shouldSign 矩阵
+test/auth_mode_test.dart::AuthMode 解析与线格式 (§13) shouldVerify 矩阵
+test/auth_mode_test.dart::AuthMode 解析与线格式 (§13) wire 往返
+test/auth_mode_test.dart::AuthMode 解析与线格式 (§13) 仅 required 触发冷却 (§3 末)
+test/auth_mode_test.dart::EnvelopeCodec 按 authMode 出站签名 (§13) open → sig 为空串，结构不变
+test/auth_mode_test.dart::EnvelopeCodec 按 authMode 出站签名 (§13) optional 有 PSK → 签；无 PSK → 空
+test/auth_mode_test.dart::EnvelopeCodec 按 authMode 出站签名 (§13) required → 总是签（即便空 PSK 也产出 64 hex）
+test/auth_mode_test.dart::EnvelopeCodec.acceptSig 按 authMode 入站 (§13) open：任意 sig（含错的）都接受
+test/auth_mode_test.dart::EnvelopeCodec.acceptSig 按 authMode 入站 (§13) optional：空 sig 放行；非空必须正确
+test/auth_mode_test.dart::EnvelopeCodec.acceptSig 按 authMode 入站 (§13) required：空 sig 失败，正确 sig 通过
+test/auth_mode_test.dart::EnvelopeCodec.acceptSig 按 authMode 入站 (§13) verify 在 open 下跳过签名但仍做时效+去重
+test/batch_upload_test.dart::BatchProgress 总量未知时不假造百分比
+test/batch_upload_test.dart::BatchProgress 按已知总量聚合,完成时补齐该文件字节
+test/batch_upload_test.dart::BatchProgress 百分比封顶 100
+test/batch_upload_test.dart::runBoundedBatch lane 数不超过任务数,空批次直接返回
+test/batch_upload_test.dart::runBoundedBatch 保序:结果按输入下标归位,与完成先后无关
+test/batch_upload_test.dart::runBoundedBatch 单个失败不取消其余,失败信息随结果返回
+test/batch_upload_test.dart::runBoundedBatch 参数非法直接抛,不静默兜底
+test/batch_upload_test.dart::runBoundedBatch 并发受限:同时在跑的任务数不超过 maxConcurrent
+test/batch_upload_test.dart::scanAudioFolder maxFiles 截断,不把巨大目录全读进来
+test/batch_upload_test.dart::scanAudioFolder name 只取文件名,path 保留完整路径
+test/batch_upload_test.dart::scanAudioFolder 扩展名大小写不敏感
+test/batch_upload_test.dart::scanAudioFolder 空目录返回空,不抛
+test/batch_upload_test.dart::scanAudioFolder 跳过非音频文件与无扩展名文件
+test/batch_upload_test.dart::scanAudioFolder 递归收集音频并按路径排序(排序=播放顺序)
+test/batch_upload_test.dart::scanAudioFolder 递归进子目录
+test/batch_upload_test.dart::uploadFilesInBatch 全成功时文案带上后缀
+test/batch_upload_test.dart::uploadFilesInBatch 成功项保持用户挑选顺序,失败项只记名字
+test/batch_upload_test.dart::uploadFilesInBatch 空列表不触发任何上传
+test/batch_upload_test.dart::uploadFilesInBatch 进度回调把聚合状态吐给 UI
+test/batch_upload_test.dart::uploadFilesInBatch 部分失败的文案列出前三个并汇总总数
+test/broker_endpoint_suggestion_test.dart::never suggests the target device as its own Broker an unknown device host disables the self check without crashing
+test/broker_endpoint_suggestion_test.dart::never suggests the target device as its own Broker falls through self tiers to the next usable candidate
+test/broker_endpoint_suggestion_test.dart::never suggests the target device as its own Broker rejects a controller link that resolves to the device itself
+test/broker_endpoint_suggestion_test.dart::never suggests the target device as its own Broker rejects a self announce hint even when the port differs
+test/broker_endpoint_suggestion_test.dart::never suggests the target device as its own Broker rejects a stale persisted endpoint pointing at the device itself
+test/broker_endpoint_suggestion_test.dart::never suggests the target device as its own Broker rejects an announce hint that is the device itself
+test/broker_endpoint_suggestion_test.dart::never suggests the target device as its own Broker self comparison ignores case and surrounding whitespace
+test/broker_endpoint_suggestion_test.dart::never suggests the target device as its own Broker still suggests a real Broker that is not the device
+test/broker_endpoint_suggestion_test.dart::suggestBrokerEndpoint priority bare host hint takes the default port
+test/broker_endpoint_suggestion_test.dart::suggestBrokerEndpoint priority blank sources yield no suggestion
+test/broker_endpoint_suggestion_test.dart::suggestBrokerEndpoint priority bracketed IPv6 hint parses host and port
+test/broker_endpoint_suggestion_test.dart::suggestBrokerEndpoint priority falls back to the device persisted endpoint when on P2P
+test/broker_endpoint_suggestion_test.dart::suggestBrokerEndpoint priority missing port falls back to the default, not zero
+test/broker_endpoint_suggestion_test.dart::suggestBrokerEndpoint priority never suggests the controller own host while on P2P
+test/broker_endpoint_suggestion_test.dart::suggestBrokerEndpoint priority prefers the Broker this controller is actually connected to
+test/broker_endpoint_suggestion_test.dart::suggestBrokerEndpoint priority rejects malformed or out-of-range hint instead of guessing
+test/broker_endpoint_suggestion_test.dart::suggestBrokerEndpoint priority source labels are operator-facing and distinct
+test/broker_endpoint_suggestion_test.dart::suggestBrokerEndpoint priority uses announce broker_hint as the weakest candidate
+test/broker_endpoint_test.dart::normalizeRemoteHost 保留可拨号主机并去除空白
+test/broker_endpoint_test.dart::normalizeRemoteHost 真实故障样本：通配监听地址不能作为 broker 远端
+test/broker_endpoint_test.dart::未连接 broker 时发送明确返回 false
+test/broker_migration_test.dart::controller switches only after every config result is applied
+test/broker_migration_test.dart::partial failure stays on P2P and retry sends only failed devices
+test/broker_migration_test.dart::preflight failure touches no Player and never switches controller
+test/cache_management_widget_test.dart::CacheManagementView 提交必确认 / 摘要 / 窄屏 成功演练后确认才下发精确候选清理(无乐观成功)
+test/cache_management_widget_test.dart::CacheManagementView 提交必确认 / 摘要 / 窄屏 摘要卡展示 §26 标量
+test/cache_management_widget_test.dart::CacheManagementView 提交必确认 / 摘要 / 窄屏 没有成功演练时真实清理入口不可用
+test/cache_management_widget_test.dart::CacheManagementView 提交必确认 / 摘要 / 窄屏 清单多选:可回收可勾选,受保护不可选
+test/cache_management_widget_test.dart::CacheManagementView 提交必确认 / 摘要 / 窄屏 清单逐项渲染:可回收 / 受保护 + 原因可见
+test/cache_management_widget_test.dart::CacheManagementView 提交必确认 / 摘要 / 窄屏 窄屏(320 宽)动作条不溢出
+test/cache_management_widget_test.dart::CacheManagementView 能力真值 / 离线闸门 无缓存能力 → 明确不可操作,无动作按钮
+test/cache_management_widget_test.dart::CacheManagementView 能力真值 / 离线闸门 有能力但离线 → 离线提示
+test/cache_management_widget_test.dart::CacheOpResultTile 终态互不混淆 dry-run success 显示「未删除」而非已删除
+test/cache_management_widget_test.dart::CacheOpResultTile 终态互不混淆 offline / timeout / partial / failed / generationConflict 各自可见
+test/cache_management_widget_test.dart::CacheOpResultTile 终态互不混淆 retry 回调被触发
+test/cache_management_widget_test.dart::CacheOpResultTile 终态互不混淆 success 无重试
+test/cache_management_widget_test.dart::CacheOpResultTile 终态互不混淆 unsupported 明确且不可重试
+test/cache_management_widget_test.dart::cacheReasonLabel 用真实线协议 token(播放端发的是无前缀原词) 全部保护 token 都有可读中文,含 prepared 与 pinned
+test/cache_management_widget_test.dart::cacheReasonLabel 用真实线协议 token(播放端发的是无前缀原词) 未知 token 原样透出,空串给占位
+test/cache_management_widget_test.dart::cacheReasonLabel 用真实线协议 token(播放端发的是无前缀原词) 跳过/失败/代次 token 保持可读
+test/cache_management_widget_test.dart::缓存与播放列表解耦 演练/清理只由缓存流产生,播放列表操作不触发 cache 操作
+test/cache_ops_test.dart::wire payload target ↔ fingerprint 对齐 Commands.cacheCleanup 必须把 device_id 写进 payload
+test/cache_ops_test.dart::wire payload target ↔ fingerprint 对齐 Commands.cacheInventory 也携带 device_id
+test/cache_ops_test.dart::归约器 —— 悬挂/终态/幂等 begin pending → cleanup_result success 落终态
+test/cache_ops_test.dart::归约器 —— 悬挂/终态/幂等 generation_mismatch / generation_changed → generationConflict
+test/cache_ops_test.dart::归约器 —— 悬挂/终态/幂等 ok=false 其它 error → failed
+test/cache_ops_test.dart::归约器 —— 悬挂/终态/幂等 operation fingerprint mismatch is stale and cannot settle pending
+test/cache_ops_test.dart::归约器 —— 悬挂/终态/幂等 幂等: 已终态后重复结果记陈旧、不再变更
+test/cache_ops_test.dart::归约器 —— 悬挂/终态/幂等 有 failed 行 → partial
+test/cache_ops_test.dart::归约器 —— 悬挂/终态/幂等 结果类型和 dry_run 必须与悬挂操作匹配
+test/cache_ops_test.dart::归约器 —— 悬挂/终态/幂等 迟到: 落到不存在的键记陈旧 unknown_op
+test/cache_ops_test.dart::归约器 —— 设备隔离/并发/超时/能力 hasPending 反映悬挂
+test/cache_ops_test.dart::归约器 —— 设备隔离/并发/超时/能力 inventory 悬挂 → inventory_result 落 success
+test/cache_ops_test.dart::归约器 —— 设备隔离/并发/超时/能力 不支持能力 → 直接 unsupported, 从不悬挂
+test/cache_ops_test.dart::归约器 —— 设备隔离/并发/超时/能力 同一 request_id 两台设备互不干扰
+test/cache_ops_test.dart::归约器 —— 设备隔离/并发/超时/能力 同设备悬挂中再 begin 同键不覆盖(并发保护)
+test/cache_ops_test.dart::归约器 —— 设备隔离/并发/超时/能力 离线 → 直接 offline
+test/cache_ops_test.dart::归约器 —— 设备隔离/并发/超时/能力 超时收割: 悬挂超过 timeout 转 timeout
+test/cache_ops_test.dart::归约器 —— 设备隔离/并发/超时/能力 重试用新 request_id 重开, 旧终态保留
+test/cache_ops_test.dart::模型防御式解析 CacheSummary null-in null-out
+test/cache_ops_test.dart::模型防御式解析 cleanup_result 完整解析
+test/cache_ops_test.dart::模型防御式解析 inventory_result + protection_reasons
+test/cache_ops_test.dart::模型防御式解析 畸形/未知字段不崩
+test/connection_status_test.dart::connectionLabel — topology-derived truth (§B) Broker connected shows Broker · 已连接
+test/connection_status_test.dart::connectionLabel — topology-derived truth (§B) Broker connecting shows Broker · 重连中
+test/connection_status_test.dart::connectionLabel — topology-derived truth (§B) Broker disconnected also shows Broker · 重连中 (auto-reconnect)
+test/connection_status_test.dart::connectionLabel — topology-derived truth (§B) P2P with no peers shows 正在发现设备 (never optimistic connected)
+test/connection_status_test.dart::connectionLabel — topology-derived truth (§B) P2P with peers shows 已连接 N 台
+test/connection_status_test.dart::connectionLabel — topology-derived truth (§B) cohosted broker is labelled Broker, not P2P
+test/connection_status_test.dart::validateBrokerPort — strict 1..65535, no silent fallback (§B) accepts in-range
+test/connection_status_test.dart::validateBrokerPort — strict 1..65535, no silent fallback (§B) rejects non-numeric / empty — never substitutes 8770
+test/connection_status_test.dart::validateBrokerPort — strict 1..65535, no silent fallback (§B) rejects zero / out of range with an error and no port
+test/connection_status_test.dart::validateBrokerPort — strict 1..65535, no silent fallback (§B) trims surrounding whitespace
+test/controller_audit_edges_test.dart::C01 authenticated derived welcome commits both modes
+test/controller_audit_edges_test.dart::C01 bad signature welcome cannot mutate modes
+test/controller_audit_edges_test.dart::C01 expired welcome cannot mutate modes
+test/controller_audit_edges_test.dart::C01 tokenless v1 open welcome remains compatible
+test/controller_audit_edges_test.dart::C01 wrong recipient welcome cannot mutate modes
+test/controller_audit_edges_test.dart::C01 wrong sender welcome cannot mutate modes
+test/controller_audit_edges_test.dart::C02 same endpoint reconnect retains automatic redial after disconnect
+test/controller_audit_edges_test.dart::C04 bad application frames and stale ready cannot verify replacement
+test/controller_audit_edges_test.dart::C05 start after interleaved stop owns a fresh working generation
+test/controller_audit_edges_test.dart::C06 broad or mismatched configuration routes are rejected
+test/controller_audit_edges_test.dart::C07 offline member and timeout retain group metadata
+test/controller_audit_edges_test.dart::C08 rebind and unrelated announces do not bypass endpoint backoff
+test/controller_audit_edges_test.dart::C08 stream onDone before ready error counts once under full cache refresh
+test/controller_audit_regression_test.dart::C01 unsigned welcome cannot downgrade required policy
+test/controller_audit_regression_test.dart::C04 dialing and HTTP upgrade are not verified application sessions
+test/controller_audit_regression_test.dart::C05 concurrent local media starts own exactly one listener
+test/controller_audit_regression_test.dart::C05 stop during pending start leaves no listener
+test/controller_audit_regression_test.dart::C07 delete group sends assign and waits for remote status
+test/controller_audit_regression_test.dart::C08 repeated discovery does not reset failure budget or backoff
+test/controller_media_token_regression_test.dart::C09 non-loopback HTTP upload must reject token before any request
+test/controller_scope_test.dart::P2P cache replies must come from the addressed live player
+test/controller_scope_test.dart::P2P removal clears raw online only for the removed player
+test/controller_scope_test.dart::P2P unicast cannot use stale job on a verified but offline player
+test/controller_scope_test.dart::P2P uses the same live group for playlist and prepare, barrier=false
+test/controller_scope_test.dart::P2P uses the same live group for playlist and prepare, barrier=true
+test/controller_scope_test.dart::blank device ID cannot turn playlist, barrier or stop into group dispatch
+test/controller_scope_test.dart::broker disconnect drops online status until a fresh wall arrives
+test/controller_scope_test.dart::broker stop has one explicit scope and never uses a broadcast fallback
+test/controller_scope_test.dart::cleanup rejects missing scope or generation before queuing or sending
+test/controller_scope_test.dart::clear binds the dialog to A, disconnect=false
+test/controller_scope_test.dart::clear binds the dialog to A, disconnect=true
+test/controller_scope_test.dart::dry-run deletion requires the exact observed generation even when wall is newer
+test/controller_scope_test.dart::group ignores offline old job, barrier=false
+test/controller_scope_test.dart::group ignores offline old job, barrier=true
+test/controller_scope_test.dart::malformed dry_run cannot settle an actual deletion
+test/controller_scope_test.dart::retry replays confirmed IDs and generation, prior dry run=false
+test/controller_scope_test.dart::retry replays confirmed IDs and generation, prior dry run=true
+test/controller_scope_test.dart::save and reconnect redials the same broker once and retires old wall
+test/controller_scope_test.dart::save and reconnect replaces P2P links without adopting the old session
+test/controller_scope_test.dart::stop removes only its ready targets from the pending barrier, group=false
+test/controller_scope_test.dart::stop removes only its ready targets from the pending barrier, group=true
+test/controller_scope_test.dart::stop withdraws ready A before timeout
+test/controller_scope_test.dart::unassigned online member blocks group prepare, barrier=false
+test/controller_scope_test.dart::unassigned online member blocks group prepare, barrier=true
+test/controller_state_audit_test.dart::C02 manual reconnect redials same broker target
+test/controller_state_audit_test.dart::C03 old Broker callback cannot populate P2P generation
+test/controller_state_audit_test.dart::C03 removed P2P session cannot retain a connected card phase
+test/controller_state_audit_test.dart::C04 restore waits for the target application session after durable readback
+test/controller_state_audit_test.dart::C06 device configuration only reaches target A
+test/derived_key_test.dart::KeyMode 协商解析 (§17.3 向后兼容) derived 显式解析；其它一律 global（缺省/未知/空 → global）
+test/derived_key_test.dart::KeyMode 协商解析 (§17.3 向后兼容) wire 往返
+test/derived_key_test.dart::PairUri §17.4 derived 携带 dk+id，不下发 psk derived build → tryParse 往返
+test/derived_key_test.dart::PairUri §17.4 derived 携带 dk+id，不下发 psk derived build：含 km=derived&dk&id，绝不含 psk
+test/derived_key_test.dart::PairUri §17.4 derived 携带 dk+id，不下发 psk derived 缺 dk/id → 回退 global 携带 psk（确保可用）
+test/derived_key_test.dart::PairUri §17.4 derived 携带 dk+id，不下发 psk km 缺失 → global（向后兼容老 broker 的 psk 码）
+test/derived_key_test.dart::PairUri §17.4 derived 携带 dk+id，不下发 psk open 模式忽略一切密钥字段（含 dk/id/km）
+test/derived_key_test.dart::deriveDeviceKey (§17.2 派生函数) = HMAC_SHA256(PSK, identity)，32 字节二进制
+test/derived_key_test.dart::deriveDeviceKey (§17.2 派生函数) hex 形式与二进制一致（仅用于 QR 携带 dk）
+test/derived_key_test.dart::deriveDeviceKey (§17.2 派生函数) hexToBytes 拒绝非法/奇数长度
+test/derived_key_test.dart::deriveDeviceKey (§17.2 派生函数) identity 逐字节参与：不归一化/不小写/不裁剪
+test/derived_key_test.dart::deriveDeviceKey (§17.2 派生函数) 不同 identity → 不同 key；同 identity → 稳定
+test/derived_key_test.dart::derived 签名/验签往返 (§17.2) controller 出站用本端 device_key 签，broker 用 PSK 派生同 key 验通过
+test/derived_key_test.dart::derived 签名/验签往返 (§17.2) controller 验 broker 帧：按 from="broker" 派生验签
+test/derived_key_test.dart::derived 签名/验签往返 (§17.2) global 模式 = v1.2 行为：直接用 PSK 当 key
+test/derived_key_test.dart::泄露隔离负向测试 (§17.5 契约符合性证据) 伪造 from=broker 的帧但用 player key 签 → 失败（防伪造下行指令）
+test/derived_key_test.dart::泄露隔离负向测试 (§17.5 契约符合性证据) 正确 key 签自己的 identity → 通过（隔离不误伤合法帧）
+test/derived_key_test.dart::泄露隔离负向测试 (§17.5 契约符合性证据) 用 identity-A 派生的 key 去签 from=identity-B 的帧 → 验签必失败丢弃
+test/derived_key_test.dart::零感知端：只持 device_key（无 PSK）(§17.4) 可用 device_key 签自己的出站帧，broker 用 PSK 派生验通过
+test/derived_key_test.dart::零感知端：只持 device_key（无 PSK）(§17.4) 无 PSK 端验非本端 from 的帧 → 无法派生 → 失败（fail-closed）
+test/device_wall_filter_test.dart::DeviceLinkCensus Broker 控制端：已连接算 Broker，不把在线设备标成 P2P
+test/device_wall_filter_test.dart::DeviceLinkCensus P2P 控制端：已连接算 P2P，失败算连不上，发现中不计
+test/device_wall_filter_test.dart::DeviceWallFilter apply filters list by groupOf
+test/device_wall_filter_test.dart::DeviceWallFilter isAll covers null/empty/sentinel
+test/device_wall_filter_test.dart::DeviceWallFilter matches keeps all when filter is all
+test/device_wall_filter_test.dart::DeviceWallFilter matches requires exact group when filtered
+test/device_wall_layout_test.dart::very narrow phone may use compact actions without affecting landscape
+test/device_wall_layout_test.dart::wide device pane keeps action buttons as labelled controls
+test/device_wall_playback_error_test.dart::AND10 device details show Android playback failure and clear on recovery
+test/envelope_test.dart::Envelope JSON 往返 toJson → fromJson 不丢字段
+test/envelope_test.dart::HMAC 签名往返 build 出的信封能被同 PSK 的 checkSig 通过
+test/envelope_test.dart::HMAC 签名往返 已知向量：sig 与手算 HMAC 一致
+test/envelope_test.dart::HMAC 签名往返 改 PSK 后旧 sig 失配
+test/envelope_test.dart::HMAC 签名往返 篡改 payload 后验签失败
+test/envelope_test.dart::canonicalJson (§3 与 broker Python json.dumps 对齐) ensure_ascii=False：非 ASCII 原样输出
+test/envelope_test.dart::canonicalJson (§3 与 broker Python json.dumps 对齐) key 递归排序 + 紧凑分隔符，无空格
+test/envelope_test.dart::canonicalJson (§3 与 broker Python json.dumps 对齐) list 内对象也排序，保持顺序
+test/envelope_test.dart::canonicalJson (§3 与 broker Python json.dumps 对齐) 空 payload
+test/envelope_test.dart::signingString (§3 拼接) 精确格式 v|type|msg_id|ts|from|to|canonical
+test/envelope_test.dart::uuid4 两次不相等
+test/envelope_test.dart::uuid4 格式与版本/变体位正确
+test/envelope_test.dart::verify 时效 + 去重 (§3) 坏签名先于时效被拒
+test/envelope_test.dart::verify 时效 + 去重 (§3) 过期(超首帧窗口)被拒
+test/envelope_test.dart::verify 时效 + 去重 (§3) 首帧通过，重复 msg_id 第二次判为 replay
+test/group_playlist_load_test.dart::loadGroupPlaylist all online but none report active_playlist -> no load, missing counted
+test/group_playlist_load_test.dart::loadGroupPlaylist divergent members still load the representative and count divergence
+test/group_playlist_load_test.dart::loadGroupPlaylist empty group fails with a clear message and no draft
+test/group_playlist_load_test.dart::loadGroupPlaylist lexicographic tie-break when play-state and group are equal
+test/group_playlist_load_test.dart::loadGroupPlaylist multiple consistent members -> matchCount == N, no divergence
+test/group_playlist_load_test.dart::loadGroupPlaylist offline members are ignored; an offline holder does not become rep
+test/group_playlist_load_test.dart::loadGroupPlaylist prefers a member whose active_playlist group matches the selection
+test/group_playlist_load_test.dart::loadGroupPlaylist prefers a playing member over an idle one when both hold playlists
+test/group_playlist_load_test.dart::loadGroupPlaylist single member with active_playlist loads it as the draft
+test/group_playlist_load_test.dart::playlistFingerprint identical id and ordered items produce equal fingerprints
+test/group_playlist_load_test.dart::playlistFingerprint same id but reordered items produce different fingerprints
+test/invite_screen_no_qr_test.dart::InviteScreen QR gating mobile invite screen shows scan button and can render a QR
+test/invite_screen_no_qr_test.dart::InviteScreen QR gating windows invite screen has no scan button and never draws a QR
+test/invite_screen_no_qr_test.dart::platform capability flags desktop (linux/macos) also has no QR display
+test/invite_screen_no_qr_test.dart::platform capability flags desktop (windows) supports neither QR scan nor QR display
+test/invite_screen_no_qr_test.dart::platform capability flags mobile supports both QR scan and QR display
+test/local_media_server_concurrency_test.dart::client disconnect returns its permit
+test/local_media_server_concurrency_test.dart::slow HTTP requests obey active limit, FIFO queue, and empty 503 contract
+test/local_media_server_concurrency_test.dart::stop unblocks queued HTTP requests and restart uses a fresh gate
+test/local_media_server_http_test.dart::GET supports strict closed, open, and suffix byte ranges
+test/local_media_server_http_test.dart::HEAD mirrors GET metadata and never has a body or consumes permit
+test/local_media_server_http_test.dart::duplicate physical Range headers are one empty 416 response
+test/local_media_server_http_test.dart::empty file without Range is a valid empty 200
+test/local_media_server_http_test.dart::malformed, multiple, empty-file, and out-of-bounds ranges are 416
+test/local_media_server_http_test.dart::methods other than GET and HEAD return 405 with Allow and empty body
+test/local_media_server_http_test.dart::successful requests do not make the server stop after ready/play window
+test/loop_mode_test.dart::ActivePlaylist.fromMap folds loop_mode legacy loop:true folds to all
+test/loop_mode_test.dart::ActivePlaylist.fromMap folds loop_mode reads loop_mode
+test/loop_mode_test.dart::Commands.playlist emits both fields loop_mode canonical + loop legacy compat
+test/loop_mode_test.dart::LoopModeCodec.resolve — the single legacy fold point canonical beats legacy when they disagree
+test/loop_mode_test.dart::LoopModeCodec.resolve — the single legacy fold point canonical loop_mode wins
+test/loop_mode_test.dart::LoopModeCodec.resolve — the single legacy fold point legacy fold: loop true=>all, false/absent=>none
+test/loop_mode_test.dart::LoopModeCodec.resolve — the single legacy fold point unknown string falls back to legacy fold, never throws
+test/loop_mode_test.dart::legacy projection legacyLoopBool: none=>false, all/one=>true
+test/media_progress_test.dart::cached/instant completion a fresh ready with no prior downloading is exactly 100/ready
+test/media_progress_test.dart::concurrent fan-out + batch aggregation mixed generations across devices do not cross-contaminate
+test/media_progress_test.dart::concurrent fan-out + batch aggregation per-device job mean and batch mean, complete only when all ready
+test/media_progress_test.dart::disconnect / forget forgetDevice drops its records and bumps revision
+test/media_progress_test.dart::failure / error error phase is recorded with reason and percent floors to 0-safe
+test/media_progress_test.dart::interrupt / cancel (E0002 risk 3) an ambient frame cannot resurrect an interrupted item into progress
+test/media_progress_test.dart::interrupt / cancel (E0002 risk 3) interruptDevice freezes in-flight items as failed, not live progress
+test/media_progress_test.dart::interrupt / cancel (E0002 risk 3) resetDevice drops all records for a cancelled (empty-replace) job
+test/media_progress_test.dart::new-job stale-ready barrier (E0002 risk 1) a brand-new item is guarded until exact job adoption
+test/media_progress_test.dart::new-job stale-ready barrier (E0002 risk 1) beginJob prunes items no longer in the active job (bounded history)
+test/media_progress_test.dart::new-job stale-ready barrier (E0002 risk 1) confirmJobStarted releases the guard for a cached-instant re-push
+test/media_progress_test.dart::new-job stale-ready barrier (E0002 risk 1) inherited ready under a new generation stays reset until fresh evidence
+test/media_progress_test.dart::new-job stale-ready barrier (E0002 risk 1) unrelated cache inventory cannot join an explicit push job
+test/media_progress_test.dart::out-of-order / backwards a lower percent in the same generation does not regress
+test/media_progress_test.dart::out-of-order / backwards ready is sticky: a later downloading frame cannot un-ready
+test/media_progress_test.dart::out-of-order / backwards retrying holds the last percent, never regresses or errors
+test/media_progress_test.dart::parseCacheValue clamps out-of-range percents
+test/media_progress_test.dart::parseCacheValue parses the wire forms
+test/media_progress_test.dart::parseCacheValue unknown/malformed degrades to pending, never throws
+test/media_progress_test.dart::reset per job (generation) a new generation resets the item to the fresh value
+test/media_progress_test.dart::single-item multi-chunk percent rises monotonically and caps <100 until ready
+test/media_progress_test.dart::stale generation a frame older than the record is dropped
+test/media_progress_test.dart::unknown content length downloading:0% (unknown total) is a valid non-negative floor
+test/media_progress_test.dart::update-storm coalescing (revision) a no-op ingest does not bump revision
+test/media_range_test.dart::parseSingleByteRange empty representations reject every Range but allow full response
+test/media_range_test.dart::parseSingleByteRange rejects a negative total
+test/media_range_test.dart::parseSingleByteRange rejects malformed and multiple ranges
+test/media_range_test.dart::parseSingleByteRange rejects unsatisfiable boundaries
+test/media_range_test.dart::parseSingleByteRange returns the full representation when Range is absent
+test/media_range_test.dart::parseSingleByteRange supports closed and open-ended ranges
+test/media_range_test.dart::parseSingleByteRange supports suffix ranges
+test/media_request_gate_test.dart::MediaRequestGate admits only the configured number concurrently
+test/media_request_gate_test.dart::MediaRequestGate rejects beyond its bounded wait queue
+test/media_request_gate_test.dart::MediaRequestGate validates runtime limits
+test/media_request_gate_test.dart::MediaRequestPermit release is idempotent
+test/media_request_gate_test.dart::a closed generation cannot admit waiters into a replacement gate
+test/media_request_gate_test.dart::close immediately releases every waiter and rejects new work
+test/media_upload_security_test.dart::C09 bearer token cannot leave over LAN HTTP without explicit permission
+test/media_upload_security_test.dart::C09 invalid origins and URL credentials are rejected
+test/media_upload_security_test.dart::C09 real loopback upload preserves v1 payload and token=
+test/media_upload_security_test.dart::C09 real loopback upload preserves v1 payload and token=test-token
+test/media_upload_security_test.dart::C09 rejected token policy never attempts HTTP upload
+test/media_upload_security_test.dart::C09 secure media origin is independent of control endpoint
+test/media_upload_security_test.dart::C09 tokenless LAN v1 and explicitly allowed HTTP remain supported
+test/messages_test.dart::AnnounceInfo 往返 (§7) toMap/fromMap 一致，broker_hint 可空
+test/messages_test.dart::AnnounceInfo 往返 (§7) 真实故障样本：声明 p2p 的设备不把普通 broker_hint 当协调端
+test/messages_test.dart::AnnounceInfo 往返 (§7) 真实故障样本：通配 broker_hint 不覆盖 P2P 直连
+test/messages_test.dart::Commands payload (§6/§9) _target 只填非空目标
+test/messages_test.dart::Commands payload (§6/§9) hello controller
+test/messages_test.dart::Commands payload (§6/§9) playlist 含全部字段
+test/messages_test.dart::Commands payload (§6/§9) playlist/status round-trip per-replace push_id
+test/messages_test.dart::Commands payload (§6/§9) prepare 可携带预缓存栅栏参数
+test/messages_test.dart::Commands payload (§6/§9) prepare 默认 start_index/seek_ms
+test/messages_test.dart::Commands payload (§6/§9) prepare/play_at carry the replace push_id
+test/messages_test.dart::Commands payload (§6/§9) set_audio_master / assign_group
+test/messages_test.dart::Commands payload (§6/§9) set_volume clamp 到 0..100
+test/messages_test.dart::DeviceStatus.fromMap (§5.1) AND10 Android error fields override idle projection and expose cause
+test/messages_test.dart::DeviceStatus.fromMap (§5.1) AND10 copyWith accepts recovery and clears active playback cause
+test/messages_test.dart::DeviceStatus.fromMap (§5.1) AND10 legacy status keeps old state and error rendering semantics
+test/messages_test.dart::DeviceStatus.fromMap (§5.1) §19 commands keep safe patch, transport, and key rotation separate
+test/messages_test.dart::DeviceStatus.fromMap (§5.1) §19 config snapshot parses only redacted values
+test/messages_test.dart::DeviceStatus.fromMap (§5.1) 完整字段解析
+test/messages_test.dart::DeviceStatus.fromMap (§5.1) 缺省/缺失字段走默认值
+test/messages_test.dart::MediaItem 序列化往返 (§6.1) fromMap(toMap) 往返一致
+test/messages_test.dart::MediaItem 序列化往返 (§6.1) isImage 判定
+test/messages_test.dart::MediaItem 序列化往返 (§6.1) toMap 仅含非空可选字段
+test/messages_test.dart::Playlist editing pure logic delete removes only selected item
+test/messages_test.dart::Playlist editing pure logic invalid edits leave list unchanged
+test/messages_test.dart::Playlist editing pure logic move preserves all items and order
+test/messages_test.dart::ThumbMeta.fromMap (§6.4) 解析 + mime 默认
+test/messages_test.dart::ThumbMeta.fromMap (§6.4) 身份字段不完整时拒绝解析
+test/messages_test.dart::WallSnapshot.fromMap (§5.2) groups + devices 嵌套解析
+test/messages_test.dart::WallSnapshot.fromMap (§5.2) 空快照
+test/messages_test.dart::fmtMs 毫秒 → mm:ss
+test/p2p_clock_test.dart::ClockMaster (§8.1 / §14.3 p2p 主时钟) ackPayload 回 t1/t2/t3 + req_msg_id
+test/p2p_clock_test.dart::ClockMaster (§8.1 / §14.3 p2p 主时钟) recvMs 缺省取 serverTime
+test/p2p_clock_test.dart::ClockMaster (§8.1 / §14.3 p2p 主时钟) serverTime 取注入的 now
+test/p2p_clock_test.dart::ClockMaster (§8.1 / §14.3 p2p 主时钟) t1 缺失或非法 → 0
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) group 匹配为空时拒绝投递,绝不扩大到全部已连接设备
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) p2p create_group creates visible empty group locally
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) p2p update_group and delete_group update local wall snapshot
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) p2p 预缓存栅栏: prepare 携带 prefetch 参数且 ready=false 只等待不点火
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) send group 扇出为逐成员 play 控制
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) setPeers 对每台拨号并发 hello
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) startSync fan prepare，收齐 ready → play_at 发各成员
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) startSync 零目标时直接失败且不创建空握手
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) status 聚合进 onWall 快照
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) time_sync → time_sync_ack（主时钟回 t2/t3 + req_msg_id）
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) update_status 在 P2P 入站链路回传给上层
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) upgrade 后连续 1013 保留指数退避 1s→2s→4s，welcome 后重置
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) §9.4b startSync(deviceId) 只锁一台: prepare/play_at 只发这一台
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) 对端消失 → 断开并 markOffline
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) 断线主动重连(C): drop 后经退避 timer 主动重拨同一端点，且不产生双连接
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) 断线主动重连(C): 对端已从发现列表移除后再断，不重连
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) 旧 link delayed ready error 不删除 replacement、不离线、不排重连
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) 根因A 归一后:status 带匹配组 → 走正常路径命中(不再触发兜底)
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) 组命令只投递已匹配成员并返回成功写入数
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) 缩略图(B): JPEG 长度与 thumb_meta 不符时严格丢弃
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) 缩略图(B): payload 设备身份与连接不符时丢弃
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) 缩略图(B): thumb_meta + 紧跟二进制帧配对 → onThumb 交出 JPEG
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) 缩略图(B): 无配对 thumb_meta 的二进制帧被丢弃(不崩)
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) 身份归一(根因A): welcome 带真实 device_id → 连接从占位 key 重绑定
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) 身份归一(根因A): 归一后 setPeers(占位)不误断活连接
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) 身份归一(根因A): 归一后组扇出走正常路径(不靠兜底) + play_at 正常下发
+test/p2p_coordinator_test.dart::P2pCoordinator 多连接 + 主时钟 + 聚合 (§14.3) 连续握手失败 6 次后停止重连，明确移除后再出现才再拨
+test/p2p_group_test.dart::GroupExpander.expand (§14.3 客户端侧扇出) all / broker → 全体
+test/p2p_group_test.dart::GroupExpander.expand (§14.3 客户端侧扇出) connected 过滤掉未连接成员
+test/p2p_group_test.dart::GroupExpander.expand (§14.3 客户端侧扇出) gid 自身带空格/大小写也能匹配
+test/p2p_group_test.dart::GroupExpander.expand (§14.3 客户端侧扇出) group 匹配容忍前后空格
+test/p2p_group_test.dart::GroupExpander.expand (§14.3 客户端侧扇出) group 匹配容忍大小写差异
+test/p2p_group_test.dart::GroupExpander.expand (§14.3 客户端侧扇出) group:<gid> → 组内全部成员
+test/p2p_group_test.dart::GroupExpander.expand (§14.3 客户端侧扇出) player 指向未连接设备 → 空
+test/p2p_group_test.dart::GroupExpander.expand (§14.3 客户端侧扇出) player:<id> → 单成员
+test/p2p_group_test.dart::GroupExpander.expand (§14.3 客户端侧扇出) 去重 + 稳定顺序
+test/p2p_group_test.dart::GroupExpander.expand (§14.3 客户端侧扇出) 未知目标格式 → 空列表，绝不能扩大为全体设备
+test/p2p_group_test.dart::GroupExpander.expand (§14.3 客户端侧扇出) 空 gid → 空列表，绝不能扩大为全体设备
+test/p2p_group_test.dart::GroupExpander.expand (§14.3 客户端侧扇出) 空组 → 空列表
+test/p2p_group_test.dart::GroupExpander.groupsOf 忽略空 group_id / 空 device_id
+test/p2p_group_test.dart::GroupExpander.groupsOf 按 group_id 归并，过滤未连接
+test/p2p_handshake_test.dart::HandshakeOrchestrator (§9) ready 按 group+playlist 回退匹配（prepareId 缺失）
+test/p2p_handshake_test.dart::HandshakeOrchestrator (§9) 收齐 ready → 立即 onPlayAt(全部 target)
+test/p2p_handshake_test.dart::HandshakeOrchestrator (§9) 收齐后超时回调不再二次点火（幂等）
+test/p2p_handshake_test.dart::HandshakeOrchestrator (§9) 超时 → onPlayAt(仅已就绪者)
+test/p2p_handshake_test.dart::HandshakeOrchestrator (§9) 超时但无人就绪 → 不发 play_at
+test/p2p_handshake_test.dart::HandshakeSession (§9.1–9.2) markFired 幂等
+test/p2p_handshake_test.dart::HandshakeSession (§9.1–9.2) playAtPayload: play_at = controllerNow + bufferMs
+test/p2p_handshake_test.dart::HandshakeSession (§9.1–9.2) playAtTargets：收齐=全部，超时=仅已就绪
+test/p2p_handshake_test.dart::HandshakeSession (§9.1–9.2) prepareId 不匹配的 ready 被忽略
+test/p2p_handshake_test.dart::HandshakeSession (§9.1–9.2) prepareId 缺失（向后兼容）放行
+test/p2p_handshake_test.dart::HandshakeSession (§9.1–9.2) 收齐全部 target 才 complete
+test/p2p_handshake_test.dart::HandshakeSession (§9.1–9.2) 非目标设备 / ready=false 被忽略
+test/p2p_wall_test.dart::P2P → shared progress machine consumption (§6.4) a stale P2P frame from a superseded job is dropped
+test/p2p_wall_test.dart::P2P → shared progress machine consumption (§6.4) concurrent P2P fan-out aggregates into a batch percent
+test/p2p_wall_test.dart::P2P → shared progress machine consumption (§6.4) multi-chunk P2P status advances machine monotonically, caps <100
+test/p2p_wall_test.dart::WallAggregator (§14.3 状态墙本地聚合) buildGroups 按 group_id 归并 + 成员排序
+test/p2p_wall_test.dart::WallAggregator (§14.3 状态墙本地聚合) markOffline 保留最后一帧但置 online=false
+test/p2p_wall_test.dart::WallAggregator (§14.3 状态墙本地聚合) mergeStatus 累积设备，snapshot 按 id 排序
+test/p2p_wall_test.dart::WallAggregator (§14.3 状态墙本地聚合) remove / clear
+test/p2p_wall_test.dart::WallAggregator (§14.3 状态墙本地聚合) 同 device_id 后帧覆盖前帧
+test/p2p_wall_test.dart::WallAggregator (§14.3 状态墙本地聚合) 带 last_seen 则保留原值
+test/p2p_wall_test.dart::WallAggregator (§14.3 状态墙本地聚合) 空 group_id 归入 (未分组)
+test/p2p_wall_test.dart::WallAggregator (§14.3 状态墙本地聚合) 缺 last_seen 用收到时刻补齐
+test/pair_uri_test.dart::PairUri.build (§15.1) name 仅非空时写入，且 URL 编码
+test/pair_uri_test.dart::PairUri.build (§15.1) open 模式不含 psk（即便传了也丢弃）
+test/pair_uri_test.dart::PairUri.build (§15.1) optional 有 psk 才写
+test/pair_uri_test.dart::PairUri.build (§15.1) required 模式含 psk
+test/pair_uri_test.dart::PairUri.build (§15.1) 特殊字符在 host/group 被编码
+test/pair_uri_test.dart::PairUri.tryParse (§15.1) build → tryParse 往返（required 带 psk）
+test/pair_uri_test.dart::PairUri.tryParse (§15.1) open URI 解析后 psk 为 null
+test/pair_uri_test.dart::PairUri.tryParse (§15.1) open 模式即便带 psk 也忽略（§15.1）
+test/pair_uri_test.dart::PairUri.tryParse (§15.1) wss 真值识别 1/true/yes
+test/pair_uri_test.dart::PairUri.tryParse (§15.1) 未知 query 参数被忽略（向前兼容）
+test/pair_uri_test.dart::PairUri.tryParse (§15.1) 缺 host → null
+test/pair_uri_test.dart::PairUri.tryParse (§15.1) 缺 port → 默认 8770；缺 mode → open
+test/pair_uri_test.dart::PairUri.tryParse (§15.1) 错 scheme / host → null
+test/playback_modes_protocol_test.dart::an old player without the transport capability is detectable
+test/playback_modes_protocol_test.dart::confirmed runtime result can update immutable device view
+test/playback_modes_protocol_test.dart::device status parses additive music and standby fields defensively
+test/playback_modes_protocol_test.dart::music playlist carries the ordering flag and defaults to shuffle
+test/playback_modes_protocol_test.dart::music playlist wire contract rejects visual media
+test/playback_modes_protocol_test.dart::next music revision uses the newest acknowledged source
+test/playback_modes_protocol_test.dart::runtime mode commands keep restore as an action not a fourth mode
+test/playback_modes_protocol_test.dart::runtime result correlates request and actual device mode
+test/playback_modes_protocol_test.dart::status reports ordering and history so the controller can echo it
+test/playlist_composition_semantics_test.dart::explicit whole-list replacement remains available
+test/playlist_composition_semantics_test.dart::ordinary composition defaults to append
+test/playlist_draft_test.dart::PlaylistDraft keeps multi-file selection order and ignores duplicate item ids
+test/playlist_draft_test.dart::PlaylistDraft loading a device status imports its active playlist and current index
+test/playlist_draft_test.dart::PlaylistDraft loading a legacy status without active playlist is a no-op
+test/playlist_draft_test.dart::PlaylistDraft loading an active playlist replaces the draft and its playback options
+test/playlist_draft_test.dart::PlaylistDraft move, remove, and clear notify while preserving an ordered list
+test/playlist_draft_test.dart::PlaylistDraft moving the current item follows it and moving another item shifts its index
+test/playlist_draft_test.dart::PlaylistDraft public item view is immutable
+test/playlist_draft_test.dart::PlaylistDraft setDurationMs edits image dwell in place, ignoring bad input
+test/push_workflow_test.dart::final push choices (§C) the two explicit choices are exactly the required labels
+test/push_workflow_test.dart::pushConfirmSummary — documents target/count/mode/cache/playback (§C) always states cached files are retained (non-destructive)
+test/push_workflow_test.dart::pushConfirmSummary — documents target/count/mode/cache/playback (§C) append mode is described as 追加 (merge), not 替换
+test/push_workflow_test.dart::pushConfirmSummary — documents target/count/mode/cache/playback (§C) replace + cache-only names target, count, replace, cache, no autoplay
+test/push_workflow_test.dart::pushConfirmSummary — documents target/count/mode/cache/playback (§C) replace + play-after-cache states playback starts after cache
+test/push_workflow_test.dart::sentAwaitingAck — truthful sent-not-done wording (§D) wraps an action into a waiting-for-ACK phrase
+test/responsive_shell_lifecycle_test.dart::dispose during in-flight init() cancels it — no post-dispose links or notify
+test/responsive_shell_lifecycle_test.dart::dispose is safe before init() has allocated links
+test/responsive_shell_lifecycle_test.dart::full init() then dispose() tears links down without error and is idempotent
+test/responsive_shell_lifecycle_test.dart::settings dialog survives ordinary pause and resume
+test/runtime_mode_request_tracker_test.dart::cancel rejects timeout-late reply without cancelling newer request
+test/runtime_mode_request_tracker_test.dart::cancelling latest request clears its authority
+test/runtime_mode_request_tracker_test.dart::latest failure completes but does not mutate wall mode
+test/runtime_mode_request_tracker_test.dart::only newest request for one device is admitted in either reply order
+test/runtime_mode_request_tracker_test.dart::out-of-order result cannot roll back newer confirmed wall mode
+test/runtime_mode_request_tracker_test.dart::send failure clears pending authority immediately
+test/runtime_mode_request_tracker_test.dart::timeout cancels authority and late success is ignored
+test/runtime_mode_request_tracker_test.dart::wrong-device, unknown and replayed replies fail closed
+test/settings_topology_test.dart::connection label reflects live topology (§B) fresh state (auto/P2P, no peers) is 正在发现设备, not connected
+test/settings_topology_test.dart::connection-mode migration (§B) a stored broker host migrates to broker mode
+test/settings_topology_test.dart::connection-mode migration (§B) an explicitly-persisted mode wins over host inference
+test/settings_topology_test.dart::connection-mode migration (§B) no stored broker host defaults to auto/P2P mode
+test/transport_migration_window_test.dart::TransportMigrationWindow close clears the window (live link observation wins)
+test/transport_migration_window_test.dart::TransportMigrationWindow close is idempotent and safe for an unknown device
+test/transport_migration_window_test.dart::TransportMigrationWindow expired entries are pruned from migratingIds
+test/transport_migration_window_test.dart::TransportMigrationWindow open marks the device as migrating
+test/transport_migration_window_test.dart::TransportMigrationWindow reopen after expiry starts a fresh window
+test/transport_migration_window_test.dart::TransportMigrationWindow untracked device is not migrating
+test/transport_migration_window_test.dart::TransportMigrationWindow window expires so a lost reply cannot pin a device forever
+test/version_code_test.dart::decodeVersionCode 1172 → 1.17.2
+test/version_code_test.dart::encodeVersionName v1.17.1 → 1171, v1.17.2 → 1172
+test/version_code_test.dart::parseUpgradeVersionInput accepts intuitive int
+test/version_code_test.dart::parseUpgradeVersionInput accepts version name
+test/version_code_test.dart::parseUpgradeVersionInput legacy small codes still accepted
+test/version_code_test.dart::parseUpgradeVersionInput pubspec form prefers +code
+test/version_code_test.dart::parseUpgradeVersionInput rejects garbage
+test/wall_state_progress_test.dart::WallState expected-item isolation (E0004 defect 2) unrelated cache inventory is ignored; aggregation uses only expected items
+test/wall_state_progress_test.dart::WallState interrupt is a strict failed terminal (E0002 risk 3) a late ready arriving AFTER interruption (reconnect frame, same generation) does not resurrect the failed job
+test/wall_state_progress_test.dart::WallState interrupt is a strict failed terminal (E0002 risk 3) an offline snapshot carrying a stale ready does NOT revive the interrupted job into success
+test/wall_state_progress_test.dart::WallState interrupt on disconnect (E0002 risk 3) a device going offline mid-job freezes progress as failed, not 100
+test/wall_state_progress_test.dart::WallState job lifecycle isolation clear prevents later historical cache from resurrecting progress
+test/wall_state_progress_test.dart::WallState job lifecycle isolation failed delivery does not create a ghost push generation
+test/wall_state_progress_test.dart::WallState job lifecycle isolation startup ambient cache inventory is not displayed as a push job
+test/wall_state_progress_test.dart::WallState push-job adoption (E0004 defect 1) E0004 defect 1: a foreign push_id frame (downloading/error/ready) never crosses the barrier before the new push is adopted
+test/wall_state_progress_test.dart::WallState push-job adoption (E0004 defect 1) legacy player (no push_id) — real download evidence releases the barrier via the downloading:<100 fallback
+test/wall_state_progress_test.dart::WallState push-job adoption (E0004 defect 1) same playlist_id + inherited ready does not jump to 100 until the new push_id is echoed

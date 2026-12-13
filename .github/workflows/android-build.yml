@@ -39,6 +39,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Verify QZX upgrade readback under native CMD
+        shell: powershell
+        run: ./scripts/tests/test_qzx_verify_update_cmd.ps1
+
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
@@ -206,9 +210,9 @@ jobs:
         shell: bash
         run: ./gradlew --no-daemon testDebugUnitTest
 
-      - name: Validate Android actual test counts
+      - name: Validate Android test identities and counts
         if: steps.detect.outputs.present == 'true'
-        run: python3 scripts/check_test_report.py junit 'android_apps/player/app/build/test-results/testDebugUnitTest/TEST-*.xml' --output test-receipts/android-summary.json
+        run: python3 scripts/check_test_report.py junit 'android_apps/player/app/build/test-results/testDebugUnitTest/TEST-*.xml' --expected-ids scripts/tests/expected-ids/android.ids --output test-receipts/android-summary.json
 
       - name: Upload Android test receipts
         if: always()

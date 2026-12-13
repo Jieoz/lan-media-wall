@@ -1,0 +1,434 @@
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::AND04_firstMusicLoadAfterRestartUsesLocalBytes
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::AND04_musicOnlyRestartRestoresReadyBeforeSourceSelection
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::AND06_safeRevisionCannotCancelMigrationRollback
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::AND06_successorTransportCannotBeRolledBackByOldOwner
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::AND06_transportSnapshotOwnerIgnoresSafeRevisionsButRejectsSuccessor
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::AND07_pausedImageKeepsRemainingDwellOnResume
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::AND07_syncedImageFreezesEpochAndResumesRemainingDwell
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::AND08_serviceDestroyCancelsAllOwnedUpdatersBeforeStaging
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::AND09_revisionOnlyCommitsMemoryDiskAndRejectsOldRevision
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::AND10_backendErrorCallbackStatusAndWatchdogRecovery
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::AND10_statusHasExplicitPlaybackFailureWithoutChangingV1StateEnum
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::wallOpt_cacheBarrierRequiresDecoderAndReportsFailure
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::wallOpt_cachedVideoWaitsForDecoderAndPlayAtReusesPrime
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::wallOpt_dwellExpiryCannotDeadlockPlaylistClear
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::wallOpt_imagePrepareKeepsCacheOnlyPath
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::wallOpt_localResetRetiresMatchingMigrationOwner
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::wallOpt_missingControllerCannotAckCachedVideo
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::wallOpt_parkedPrepareAcknowledgesOriginalMessageOnlyAfterAdoption
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::wallOpt_replacedControllerCannotCertifyItsOwnSuccessor
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::wallOpt_settingsRestartReplacesOnlyTheLiveTransport
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::wallOpt_stopRevokesQueuedMusicAndUiRestore
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::wallOpt_stopSilencesLateMusicErrorAndCompletion
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::wallOpt_supersededAndStoppedPrepareCannotReplyLate
+com.jieoz.lanmediawall.player.AndroidAuditServiceRegressionTest::wallOpt_unfinishedSeekTimesOutOnce
+com.jieoz.lanmediawall.player.AndroidNetTest::caches_usable_ip_to_avoid_repeated_shell_probes
+com.jieoz.lanmediawall.player.AndroidNetTest::falls_back_to_dhcp_wlan0_property
+com.jieoz.lanmediawall.player.AndroidNetTest::falls_back_to_netcfg_up_interface
+com.jieoz.lanmediawall.player.AndroidNetTest::rejects_loopback_and_unspecified_ips
+com.jieoz.lanmediawall.player.AndroidNetTest::uses_java_interface_ip_first
+com.jieoz.lanmediawall.player.ConnStateTest::configured service request times out into actionable failure
+com.jieoz.lanmediawall.player.ConnStateTest::fresh install is waiting for setup rather than starting
+com.jieoz.lanmediawall.player.ConnStateTest::live service never gets mislabeled as failed
+com.jieoz.lanmediawall.player.ConnStateTest::transport progression remains untouched
+com.jieoz.lanmediawall.player.DiagnosticsRefreshPolicyTest::service becoming ready refreshes diagnostics
+com.jieoz.lanmediawall.player.DiagnosticsRefreshPolicyTest::service disappearing refreshes diagnostics
+com.jieoz.lanmediawall.player.DiagnosticsRefreshPolicyTest::unchanged service availability does not repeatedly probe diagnostics
+com.jieoz.lanmediawall.player.MusicQueueTest::adopt reseats the queue after a restart without replaying it
+com.jieoz.lanmediawall.player.MusicQueueTest::empty playlist clears the pointer instead of throwing
+com.jieoz.lanmediawall.player.MusicQueueTest::history is bounded so long running boxes do not grow forever
+com.jieoz.lanmediawall.player.MusicQueueTest::peek next declines to guess in shuffle mode
+com.jieoz.lanmediawall.player.MusicQueueTest::peek next names the upcoming track in list order for prefetch
+com.jieoz.lanmediawall.player.MusicQueueTest::prev at the bottom of history holds instead of jumping
+com.jieoz.lanmediawall.player.MusicQueueTest::prev replays actual history not another random track
+com.jieoz.lanmediawall.player.MusicQueueTest::prev skips history entries no longer in the list
+com.jieoz.lanmediawall.player.MusicQueueTest::sequential mode follows the controller list order and wraps
+com.jieoz.lanmediawall.player.MusicQueueTest::sequential prev walks back through the list
+com.jieoz.lanmediawall.player.MusicQueueTest::set shuffle reports only real changes
+com.jieoz.lanmediawall.player.MusicQueueTest::shuffle lap plays every track once before repeating
+com.jieoz.lanmediawall.player.MusicQueueTest::single item playlist is continuous in both directions
+com.jieoz.lanmediawall.player.MusicQueueTest::toggling shuffle keeps the setting across a queue reset
+com.jieoz.lanmediawall.player.PlaybackModeStateTest::duplicate standby preserves music restore target
+com.jieoz.lanmediawall.player.PlaybackModeStateTest::invalid standby predecessor restores visual safely
+com.jieoz.lanmediawall.player.PlaybackModeStateTest::music is an explicit mode separate from visual playback
+com.jieoz.lanmediawall.player.PrepareGenerationTest::cancel invalidates current waiter
+com.jieoz.lanmediawall.player.PrepareGenerationTest::new prepare invalidates old waiter
+com.jieoz.lanmediawall.player.PrepareGenerationTest::replacement waits for current owned side effects and stale waiter cannot resume
+com.jieoz.lanmediawall.player.ShuffleBagTest::empty and single item playlists are safe and continuous
+com.jieoz.lanmediawall.player.ShuffleBagTest::every item plays once before reshuffle without boundary repeat
+com.jieoz.lanmediawall.player.TransportGenerationTest::currentTransportCallbackOwnsGeneration
+com.jieoz.lanmediawall.player.TransportGenerationTest::staleTransportCallbackCannotMutateCurrentGeneration
+com.jieoz.lanmediawall.player.boot.BootAuditFormatTest::detail_newlines_are_flattened_so_one_record_stays_one_line
+com.jieoz.lanmediawall.player.boot.BootAuditFormatTest::empty_detail_is_preserved
+com.jieoz.lanmediawall.player.boot.BootAuditFormatTest::format_is_single_line_with_fixed_key_order
+com.jieoz.lanmediawall.player.cache.AndroidAuditCacheRegressionTest::AND01_invalidShaAndExtensionCannotBecomePaths
+com.jieoz.lanmediawall.player.cache.AndroidAuditCacheRegressionTest::AND01_symlinkCannotRestoreOutsideFile
+com.jieoz.lanmediawall.player.cache.AndroidAuditCacheRegressionTest::AND01_symlinkPartCannotWriteOutsideFile
+com.jieoz.lanmediawall.player.cache.AndroidAuditCacheRegressionTest::AND01_traversalNeverResolvesOutsideRoot
+com.jieoz.lanmediawall.player.cache.AndroidAuditCacheRegressionTest::AND02_sameShaAliasesUseOnePhysicalDownload
+com.jieoz.lanmediawall.player.cache.AndroidAuditCacheRegressionTest::AND03_liveReadyCorruptionRefetchesWithoutPrune
+com.jieoz.lanmediawall.player.cache.AndroidAuditCacheRegressionTest::AND03_liveReadyDeletionRefetchesWithoutPrune
+com.jieoz.lanmediawall.player.cache.AndroidAuditCacheRegressionTest::AND03_liveReadySizeChangeRefetchesWithoutPrune
+com.jieoz.lanmediawall.player.cache.AndroidAuditCacheRegressionTest::AND03_recoveryInvalidatesLiveReadyWithoutPrune
+com.jieoz.lanmediawall.player.cache.AndroidAuditCacheRegressionTest::wallOpt_repeatedPrefetchPromotesRealDeferredWorker
+com.jieoz.lanmediawall.player.cache.AndroidAuditCacheRegressionTest::wallOpt_retiredQueuedTokenCannotSwallowItsReplacement
+com.jieoz.lanmediawall.player.cache.AndroidAuditCacheRegressionTest::wallOpt_retryFromErrorNotificationQueuesRealSuccessor
+com.jieoz.lanmediawall.player.cache.BoundedDownloadExecutorTest::foreground promotion runs queued item before background fifo
+com.jieoz.lanmediawall.player.cache.BoundedDownloadExecutorTest::never runs more than configured downloads concurrently
+com.jieoz.lanmediawall.player.cache.BoundedDownloadExecutorTest::pending bound rejects without retaining item
+com.jieoz.lanmediawall.player.cache.BoundedDownloadExecutorTest::same item is deduplicated while queued or active
+com.jieoz.lanmediawall.player.cache.BoundedDownloadExecutorTest::shutdown cancels every queued task and interrupts active task
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::active_cannot_be_deleted
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::delete_failure_reports_delete_failed
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::delete_failure_shared_alias_prunes_nothing
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::direct_broad_commit_is_rejected
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::dry_run_is_not_journaled_as_terminal
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::dry_run_reports_candidates_without_mutating
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::dry_run_shared_alias_prunes_nothing
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::expected_push_mismatch_fails_closed
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::generation_change_between_plan_and_commit_aborts
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::group_request_fingerprint_matches_broker_not_device
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::idle_device_destructive_commit_is_forbidden_fail_closed
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::inflight_cannot_be_deleted
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::last_task_cannot_be_deleted
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::missing_file_reports_not_found
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::pinned_cannot_be_deleted
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::playing_cannot_be_deleted
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::playlist_history_alone_is_reclaimable
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::prepared_cannot_be_deleted
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::repeated_request_id_does_not_delete_twice
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::scan_does_not_hold_generation_lock_for_its_whole_duration
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::selected_commit_requires_ids_and_generation
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::selected_duplicate_id_deletes_and_prunes_once
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::selected_mode_targets_only_given_ids
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::selected_one_alias_prunes_all_aliases_of_shared_blob
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::selected_unknown_id_is_not_found
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::shared_blob_not_deleted_while_any_ref_protected
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::success_prunes_index_and_updates_summary
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::target_derives_from_payload_like_broker
+com.jieoz.lanmediawall.player.cache.CacheCleanupTest::unreferenced_mode_prunes_every_alias_of_reclaimed_blob
+com.jieoz.lanmediawall.player.cache.CacheEvictionTest::effective_quota_cap_wins_when_disk_is_roomy
+com.jieoz.lanmediawall.player.cache.CacheEvictionTest::effective_quota_includes_current_cache_in_available
+com.jieoz.lanmediawall.player.cache.CacheEvictionTest::effective_quota_is_min_of_cap_and_space_percent
+com.jieoz.lanmediawall.player.cache.CacheEvictionTest::evicts_all_unprotected_when_still_over
+com.jieoz.lanmediawall.player.cache.CacheEvictionTest::evicts_least_recently_used_first
+com.jieoz.lanmediawall.player.cache.CacheEvictionTest::fake_capacity_never_raises_quota_above_absolute_ceiling
+com.jieoz.lanmediawall.player.cache.CacheEvictionTest::larger_file_breaks_access_time_tie
+com.jieoz.lanmediawall.player.cache.CacheEvictionTest::never_evicts_protected_even_if_over_quota
+com.jieoz.lanmediawall.player.cache.CacheEvictionTest::operator_can_only_tighten_below_ceiling
+com.jieoz.lanmediawall.player.cache.CacheEvictionTest::orphans_are_unreferenced_and_unprotected
+com.jieoz.lanmediawall.player.cache.CacheEvictionTest::protected_counts_toward_total_but_unprotected_is_evicted
+com.jieoz.lanmediawall.player.cache.CacheEvictionTest::protected_is_never_an_orphan_even_if_unreferenced
+com.jieoz.lanmediawall.player.cache.CacheEvictionTest::space_percent_can_only_tighten_not_grow
+com.jieoz.lanmediawall.player.cache.CacheEvictionTest::stops_as_soon_as_under_quota
+com.jieoz.lanmediawall.player.cache.CacheEvictionTest::under_quota_evicts_nothing
+com.jieoz.lanmediawall.player.cache.CacheEvictionTest::zero_configured_falls_back_to_absolute_ceiling
+com.jieoz.lanmediawall.player.cache.CacheHashTest::canonical_string_shape
+com.jieoz.lanmediawall.player.cache.CacheHashTest::empty_playlist_is_stable
+com.jieoz.lanmediawall.player.cache.CacheHashTest::hash_is_sha256_of_canonical
+com.jieoz.lanmediawall.player.cache.CacheHashTest::hash_matches_pinned_cross_language_value
+com.jieoz.lanmediawall.player.cache.CacheHashTest::item_order_changes_hash
+com.jieoz.lanmediawall.player.cache.CacheHashTest::legacy_loop_bool_folds_into_loop_mode
+com.jieoz.lanmediawall.player.cache.CacheHashTest::loop_mode_change_changes_hash
+com.jieoz.lanmediawall.player.cache.CacheHashTest::missing_duration_and_sha_normalize
+com.jieoz.lanmediawall.player.cache.CacheHashTest::playlist_id_and_push_id_do_not_affect_hash
+com.jieoz.lanmediawall.player.cache.CacheReferenceSnapshotTest::active_is_protected
+com.jieoz.lanmediawall.player.cache.CacheReferenceSnapshotTest::inflight_is_protected
+com.jieoz.lanmediawall.player.cache.CacheReferenceSnapshotTest::last_task_is_protected
+com.jieoz.lanmediawall.player.cache.CacheReferenceSnapshotTest::pinned_is_protected
+com.jieoz.lanmediawall.player.cache.CacheReferenceSnapshotTest::playing_is_protected
+com.jieoz.lanmediawall.player.cache.CacheReferenceSnapshotTest::playing_takes_precedence_over_active
+com.jieoz.lanmediawall.player.cache.CacheReferenceSnapshotTest::playlist_history_alone_does_not_protect
+com.jieoz.lanmediawall.player.cache.CacheReferenceSnapshotTest::prepared_is_protected
+com.jieoz.lanmediawall.player.cache.CacheReferenceSnapshotTest::shared_blob_protects_all_ids
+com.jieoz.lanmediawall.player.cache.CacheReferenceSnapshotTest::unknown_item_is_not_found
+com.jieoz.lanmediawall.player.cache.CacheReferenceSnapshotTest::unreferenced_is_deletable
+com.jieoz.lanmediawall.player.cache.DownloaderLargePlaylistTest::200-item playlist completes with no queue-full failures
+com.jieoz.lanmediawall.player.cache.DownloaderLargePlaylistTest::backlog does not raise the concurrency ceiling
+com.jieoz.lanmediawall.player.cache.DownloaderLargePlaylistTest::overflow items report pending rather than error
+com.jieoz.lanmediawall.player.cache.DownloaderLargePlaylistTest::stop drains backlog instead of leaving items pending
+com.jieoz.lanmediawall.player.cache.DownloaderRehashTest::hashing does not hold the downloader monitor
+com.jieoz.lanmediawall.player.cache.DownloaderRehashTest::memo is invalidated when the file changes on disk
+com.jieoz.lanmediawall.player.cache.DownloaderRehashTest::re-saving after a deletion does not re-hash unchanged files
+com.jieoz.lanmediawall.player.cache.DownloaderRehashTest::restore after index loss reuses the memo
+com.jieoz.lanmediawall.player.cache.DownloaderRetryTest::503 retry-after resumes partial file with range and accepts 206
+com.jieoz.lanmediawall.player.cache.DownloaderRetryTest::stop cancels call blocked in response-body read and waits for worker
+com.jieoz.lanmediawall.player.cache.DownloaderRetryTest::stop owns call creation-registration window and waits for worker
+com.jieoz.lanmediawall.player.cache.DownloaderRetryTest::stop while retrying is terminal and keeps part
+com.jieoz.lanmediawall.player.cache.DownloaderTransportRetryTest::mid-stream disconnect resumes with Range instead of restarting
+com.jieoz.lanmediawall.player.cache.DownloaderTransportRetryTest::stop during transport retry is terminal and never loops
+com.jieoz.lanmediawall.player.cache.DownloaderTransportRetryTest::transient ConnectException is retried and the item still becomes ready
+com.jieoz.lanmediawall.player.cache.DownloaderTransportRetryTest::transport retries share the budget and report the real exception name
+com.jieoz.lanmediawall.player.cache.LiveCacheBackendTest::active_generation_and_playing_protected_leftover_reclaimed
+com.jieoz.lanmediawall.player.cache.LiveCacheBackendTest::commit_deletes_unreferenced_and_prunes_index
+com.jieoz.lanmediawall.player.cache.LiveCacheBackendTest::downloader_ownership_rejects_paths_outside_cache_root
+com.jieoz.lanmediawall.player.cache.LiveCacheBackendTest::dry_run_deletes_nothing
+com.jieoz.lanmediawall.player.cache.LiveCacheBackendTest::expected_push_mismatch_deletes_nothing
+com.jieoz.lanmediawall.player.cache.LiveCacheBackendTest::idempotent_replay_never_deletes_twice
+com.jieoz.lanmediawall.player.cache.LiveCacheBackendTest::last_task_item_is_protected
+com.jieoz.lanmediawall.player.cache.LiveCacheBackendTest::shared_content_protected_transitively_through_live_paths
+com.jieoz.lanmediawall.player.cache.LiveCacheBackendTest::shared_content_protected_when_only_unprotected_alias_is_ready
+com.jieoz.lanmediawall.player.cache.MusicPlaylistTest::empty music playlist is a valid editable clear
+com.jieoz.lanmediawall.player.cache.MusicPlaylistTest::music playlist accepts only audio items and preserves revision
+com.jieoz.lanmediawall.player.cache.MusicPlaylistTest::visual media cannot enter the music playlist
+com.jieoz.lanmediawall.player.cache.PlaylistOpsTest::append dedupes by item_id and updates in place
+com.jieoz.lanmediawall.player.cache.PlaylistOpsTest::append onto empty behaves like replace
+com.jieoz.lanmediawall.player.cache.PlaylistOpsTest::append preserves the current index on the same item
+com.jieoz.lanmediawall.player.cache.PlaylistOpsTest::mode parse defaults to replace for unknown or absent
+com.jieoz.lanmediawall.player.cache.PlaylistOpsTest::only empty replace is the clear-and-stop command
+com.jieoz.lanmediawall.player.cache.PlaylistOpsTest::push A then append B yields A,B
+com.jieoz.lanmediawall.player.cache.PlaylistOpsTest::replace restarts sequence at head
+com.jieoz.lanmediawall.player.cache.PlaylistOpsTest::two distinct items make prev-next reach distinct targets
+com.jieoz.lanmediawall.player.cache.PlaylistOpsTest::withItems rebuilds raw so it round-trips through fromJson
+com.jieoz.lanmediawall.player.cache.RangeMathTest::cache_entry_status_rendering
+com.jieoz.lanmediawall.player.cache.RangeMathTest::expected_total_200_full_body
+com.jieoz.lanmediawall.player.cache.RangeMathTest::expected_total_206_content_length_only
+com.jieoz.lanmediawall.player.cache.RangeMathTest::expected_total_206_with_content_range
+com.jieoz.lanmediawall.player.cache.RangeMathTest::parse_content_range_total
+com.jieoz.lanmediawall.player.cache.RangeMathTest::percent_math
+com.jieoz.lanmediawall.player.cache.RangeMathTest::range_header_fresh_is_null
+com.jieoz.lanmediawall.player.cache.RangeMathTest::range_header_resume
+com.jieoz.lanmediawall.player.diag.TakeoverForensicsFormatTest::capList_at_exact_limit_does_not_add_marker
+com.jieoz.lanmediawall.player.diag.TakeoverForensicsFormatTest::capList_returns_input_untouched_when_within_limit
+com.jieoz.lanmediawall.player.diag.TakeoverForensicsFormatTest::capList_truncates_and_appends_a_single_more_marker
+com.jieoz.lanmediawall.player.diag.TakeoverForensicsFormatTest::homeCandidateLine_has_fixed_shape_and_no_newline
+com.jieoz.lanmediawall.player.diag.TakeoverForensicsFormatTest::joinIds_is_stable_comma_join
+com.jieoz.lanmediawall.player.diag.TakeoverForensicsFormatTest::looksInteresting_matches_tokens_in_package_or_label_case_insensitively
+com.jieoz.lanmediawall.player.diag.TakeoverForensicsFormatTest::packageLine_renders_unknown_version_as_question_mark
+com.jieoz.lanmediawall.player.media.BackendMetricsTest::default_summary_has_no_fake_values
+com.jieoz.lanmediawall.player.media.BackendMetricsTest::dropped_frames_are_na_until_enabled_then_accumulate
+com.jieoz.lanmediawall.player.media.BackendMetricsTest::enabled_dropped_frames_start_at_zero_not_na
+com.jieoz.lanmediawall.player.media.BackendMetricsTest::lifecycle_counts_accumulate
+com.jieoz.lanmediawall.player.media.BackendMetricsTest::new_item_resets_per_item_fields_but_keeps_session_counts
+com.jieoz.lanmediawall.player.media.BackendMetricsTest::video_size_renders_when_known
+com.jieoz.lanmediawall.player.media.BackendSelectorTest::auto_default_is_the_qzx_validated_mediaplayer
+com.jieoz.lanmediawall.player.media.BackendSelectorTest::backend_id_round_trips
+com.jieoz.lanmediawall.player.media.BackendSelectorTest::blank_and_auto_config_fall_through_to_auto_default
+com.jieoz.lanmediawall.player.media.BackendSelectorTest::configured_concrete_backend_wins_over_auto
+com.jieoz.lanmediawall.player.media.BackendSelectorTest::decision_label_is_greppable
+com.jieoz.lanmediawall.player.media.BackendSelectorTest::garbage_override_falls_through_to_config_then_auto
+com.jieoz.lanmediawall.player.media.BackendSelectorTest::override_beats_configuration
+com.jieoz.lanmediawall.player.media.BackendSelectorTest::override_is_case_and_whitespace_tolerant
+com.jieoz.lanmediawall.player.media.BackendSelectorTest::persisted_settings_value_resolves_to_the_picked_kernel
+com.jieoz.lanmediawall.player.media.FailedBackendPolicyTest::blankErrorIsTreatedAsHealthy
+com.jieoz.lanmediawall.player.media.FailedBackendPolicyTest::failedBackendIsStoppedNotPaused
+com.jieoz.lanmediawall.player.media.FailedBackendPolicyTest::healthyBackendIsPaused
+com.jieoz.lanmediawall.player.media.FailedBackendPolicyTest::loadStageFailuresAlsoStop
+com.jieoz.lanmediawall.player.media.LoopBoundaryStateMachineTest::nearEosShowsOnlyOnce
+com.jieoz.lanmediawall.player.media.LoopBoundaryStateMachineTest::normalProgressDoesNotTrigger
+com.jieoz.lanmediawall.player.media.LoopBoundaryStateMachineTest::rearmsForAnotherLoop
+com.jieoz.lanmediawall.player.media.LoopBoundaryStateMachineTest::resetClearsVisibleOverlay
+com.jieoz.lanmediawall.player.media.LoopBoundaryStateMachineTest::seekAndPauseDoNotLookLikeLoop
+com.jieoz.lanmediawall.player.media.LoopBoundaryStateMachineTest::unknownDurationAndJitterAreSafe
+com.jieoz.lanmediawall.player.media.LoopBoundaryStateMachineTest::wrapThenSustainedProgressHides
+com.jieoz.lanmediawall.player.media.LoopOverlayOwnerTest::replacementRejectsOldCallback
+com.jieoz.lanmediawall.player.media.RemoteLoadPolicyTest::failedBackendStillStopsRatherThanPauses
+com.jieoz.lanmediawall.player.media.RemoteLoadPolicyTest::localPathsStayInline
+com.jieoz.lanmediawall.player.media.RemoteLoadPolicyTest::onlyOneOfTimeoutOrCompletionSettlesTheLoad
+com.jieoz.lanmediawall.player.media.RemoteLoadPolicyTest::remoteSchemesMustOpenOffMainThread
+com.jieoz.lanmediawall.player.media.RemoteLoadPolicyTest::slowRemoteOpenDoesNotBlockTheDispatchThread
+com.jieoz.lanmediawall.player.media.RemoteLoadPolicyTest::timeoutBudgetFailsFasterThanTcpGiveUp
+com.jieoz.lanmediawall.player.media.ThumbnailPolicyTest::1080p source captures directly at bounded dimensions
+com.jieoz.lanmediawall.player.media.ThumbnailPolicyTest::a cached thumbnail is always reused regardless of attempt state
+com.jieoz.lanmediawall.player.media.ThumbnailPolicyTest::a video with no cache extracts once when not yet attempted
+com.jieoz.lanmediawall.player.media.ThumbnailPolicyTest::audio items never extract
+com.jieoz.lanmediawall.player.media.ThumbnailPolicyTest::audio playback idles the thumbnail loop instead of waking to do nothing
+com.jieoz.lanmediawall.player.media.ThumbnailPolicyTest::capture is skipped when playback crosses an item boundary
+com.jieoz.lanmediawall.player.media.ThumbnailPolicyTest::failed extraction retries are bounded
+com.jieoz.lanmediawall.player.media.ThumbnailPolicyTest::image items extract a real thumbnail
+com.jieoz.lanmediawall.player.media.ThumbnailPolicyTest::invalid dimensions suppress capture
+com.jieoz.lanmediawall.player.media.ThumbnailPolicyTest::legacy video keeps thumbnails but captures at a conservative cadence
+com.jieoz.lanmediawall.player.media.ThumbnailPolicyTest::modern or non-video playback keeps the normal thumbnail cadence
+com.jieoz.lanmediawall.player.media.ThumbnailPolicyTest::small source is never enlarged
+com.jieoz.lanmediawall.player.media.ThumbnailPolicyTest::transition freeze capture is near-fullscreen not controller-thumb
+com.jieoz.lanmediawall.player.media.ThumbnailSingleFlightTest::closing a lease twice does not unlock a newer capture
+com.jieoz.lanmediawall.player.media.ThumbnailSingleFlightTest::only one capture can run until the lease is closed
+com.jieoz.lanmediawall.player.media.TransitionPolicyTest::NONE advances on end so playback can stop at completion
+com.jieoz.lanmediawall.player.media.TransitionPolicyTest::ONE repeats current item via OEM continuous regardless of count
+com.jieoz.lanmediawall.player.media.TransitionPolicyTest::api19 single-VDEC target swaps immediately
+com.jieoz.lanmediawall.player.media.TransitionPolicyTest::modern but single-decoder box still swaps immediately
+com.jieoz.lanmediawall.player.media.TransitionPolicyTest::multi-VDEC modern box may hold last frame
+com.jieoz.lanmediawall.player.media.TransitionPolicyTest::multi-item ALL advances on end not REPEAT_ONE
+com.jieoz.lanmediawall.player.media.TransitionPolicyTest::single-item ALL still loops seamlessly via OEM continuous
+com.jieoz.lanmediawall.player.media.TransitionPolicyTest::two decoders but old API still swaps immediately
+com.jieoz.lanmediawall.player.media.VideoCodecPolicyTest::api_software_only_flag_wins_even_for_vendor_name
+com.jieoz.lanmediawall.player.media.VideoCodecPolicyTest::c2_android_is_software
+com.jieoz.lanmediawall.player.media.VideoCodecPolicyTest::classify_label_matches_decision
+com.jieoz.lanmediawall.player.media.VideoCodecPolicyTest::filter_keeps_only_hardware_and_reports_when_none
+com.jieoz.lanmediawall.player.media.VideoCodecPolicyTest::google_omx_is_software
+com.jieoz.lanmediawall.player.media.VideoCodecPolicyTest::hisi_vendor_decoder_is_hardware
+com.jieoz.lanmediawall.player.media.VideoCodecPolicyTest::other_vendor_decoder_is_hardware_when_not_flagged_software
+com.jieoz.lanmediawall.player.media.VideoTransitionStateMachineTest::cached old frame remains until new first frame
+com.jieoz.lanmediawall.player.media.VideoTransitionStateMachineTest::load failure always removes overlay
+com.jieoz.lanmediawall.player.media.VideoTransitionStateMachineTest::transition without cached frame never invents an overlay
+com.jieoz.lanmediawall.player.net.AndroidAuditBrokerRegressionTest::AND05_reconnectRelearnsBothSignsAndRejectsStaleAfterBootstrap
+com.jieoz.lanmediawall.player.net.BrokerClientAuthorityTest::auto_discovered_plan_remains_non_authoritative_through_client_factory
+com.jieoz.lanmediawall.player.net.BrokerClientAuthorityTest::default_broker_client_is_not_an_unauthenticated_ota_authority
+com.jieoz.lanmediawall.player.net.BrokerClientAuthorityTest::only_explicit_operator_configured_broker_client_is_ota_authority
+com.jieoz.lanmediawall.player.net.BrokerClientAuthorityTest::persisted_broker_plan_becomes_authoritative_through_client_factory
+com.jieoz.lanmediawall.player.net.ControllerLeaseTest::active first connection rejects second
+com.jieoz.lanmediawall.player.net.ControllerLeaseTest::activity renews only current connection lease
+com.jieoz.lanmediawall.player.net.ControllerLeaseTest::expired connection is atomically replaced
+com.jieoz.lanmediawall.player.net.ControllerLeaseTest::first connection acquires ownership
+com.jieoz.lanmediawall.player.net.ControllerLeaseTest::stale finally cannot clear replacement generation
+com.jieoz.lanmediawall.player.net.CoordinatorLinkDeliveryTest::requiredSendReturnsMessageIdWhenFrameWasAccepted
+com.jieoz.lanmediawall.player.net.CoordinatorLinkDeliveryTest::requiredSendThrowsWhenTransportRejectedFrame
+com.jieoz.lanmediawall.player.net.DerivedKeyTest::buildWithDeviceKey_verifies_under_derived
+com.jieoz.lanmediawall.player.net.DerivedKeyTest::cross_key_mode_verify_fails
+com.jieoz.lanmediawall.player.net.DerivedKeyTest::deriveKey_broker_identity_vector
+com.jieoz.lanmediawall.player.net.DerivedKeyTest::deriveKey_identity_is_byte_exact_no_normalization
+com.jieoz.lanmediawall.player.net.DerivedKeyTest::deriveKey_is_hmac_psk_identity_32_bytes
+com.jieoz.lanmediawall.player.net.DerivedKeyTest::deriveKey_per_identity_differs
+com.jieoz.lanmediawall.player.net.DerivedKeyTest::derived_broker_downlink_sig_matches_python
+com.jieoz.lanmediawall.player.net.DerivedKeyTest::derived_build_verify_roundtrip
+com.jieoz.lanmediawall.player.net.DerivedKeyTest::derived_player_status_sig_matches_python
+com.jieoz.lanmediawall.player.net.DerivedKeyTest::dkOnly_fails_closed_when_no_key_for_identity
+com.jieoz.lanmediawall.player.net.DerivedKeyTest::dkOnly_verifies_broker_downlink_with_broker_key_resolver
+com.jieoz.lanmediawall.player.net.DerivedKeyTest::global_player_status_sig_matches_python_and_differs_from_derived
+com.jieoz.lanmediawall.player.net.DerivedKeyTest::hexToBytes_roundtrips_device_key
+com.jieoz.lanmediawall.player.net.DerivedKeyTest::keyMode_parse_defaults_to_global
+com.jieoz.lanmediawall.player.net.DerivedKeyTest::leak_isolation_forging_broker_from_player_key_rejected
+com.jieoz.lanmediawall.player.net.DerivedKeyTest::leak_isolation_signed_as_A_claiming_from_B_is_rejected
+com.jieoz.lanmediawall.player.net.DerivedKeyTest::open_mode_ignores_key_mode
+com.jieoz.lanmediawall.player.net.DerivedKeyTest::signWithKey_equals_derived_sign
+com.jieoz.lanmediawall.player.net.DiscoveryTest::broker_client_open_without_key_emits_unsigned_announce_without_throwing
+com.jieoz.lanmediawall.player.net.DiscoveryTest::broker_client_optional_with_key_still_signs_announce
+com.jieoz.lanmediawall.player.net.DiscoveryTest::broker_client_optional_without_key_emits_unsigned_announce_without_throwing
+com.jieoz.lanmediawall.player.net.DiscoveryTest::broker_client_required_derived_device_key_signs_announce
+com.jieoz.lanmediawall.player.net.DiscoveryTest::required_global_with_psk_still_signs_announce
+com.jieoz.lanmediawall.player.net.DiscoveryTest::required_global_without_psk_fails_closed_without_hmac_exception
+com.jieoz.lanmediawall.player.net.DiscoveryTest::required_without_any_key_fails_closed_without_hmac_exception
+com.jieoz.lanmediawall.player.net.EnvelopeTest::build_then_verify_roundtrip
+com.jieoz.lanmediawall.player.net.EnvelopeTest::canonical_array_of_objects_and_ints
+com.jieoz.lanmediawall.player.net.EnvelopeTest::canonical_empty_object
+com.jieoz.lanmediawall.player.net.EnvelopeTest::canonical_nested_nonAscii_sortedKeys
+com.jieoz.lanmediawall.player.net.EnvelopeTest::canonical_string_escaping
+com.jieoz.lanmediawall.player.net.EnvelopeTest::hmac_empty_payload_vector
+com.jieoz.lanmediawall.player.net.EnvelopeTest::hmac_escaping_vector
+com.jieoz.lanmediawall.player.net.EnvelopeTest::hmac_hello_vector
+com.jieoz.lanmediawall.player.net.EnvelopeTest::hmac_playat_vector
+com.jieoz.lanmediawall.player.net.EnvelopeTest::parse_roundtrip_preserves_integers
+com.jieoz.lanmediawall.player.net.EnvelopeTest::parse_unicode_escape_decodes
+com.jieoz.lanmediawall.player.net.EnvelopeTest::verify_dedups_replayed_msg_id
+com.jieoz.lanmediawall.player.net.EnvelopeTest::verify_rejects_stale_timestamp
+com.jieoz.lanmediawall.player.net.EnvelopeTest::verify_rejects_tampered_signature
+com.jieoz.lanmediawall.player.net.EnvelopeTest::verify_rejects_wrong_psk
+com.jieoz.lanmediawall.player.net.JsonBuildersTest::integerAccessorsAcceptExactInRangeValues
+com.jieoz.lanmediawall.player.net.JsonBuildersTest::integerAccessorsRejectFractionsAndOverflow
+com.jieoz.lanmediawall.player.net.TransportSelectorTest::auto intent may select a discoverable broker
+com.jieoz.lanmediawall.player.net.TransportSelectorTest::cleared broker config restores p2p server even when key material remains
+com.jieoz.lanmediawall.player.net.TransportSelectorTest::configured broker remains the authoritative client endpoint
+com.jieoz.lanmediawall.player.net.TransportSelectorTest::explicit p2p intent ignores a discoverable broker
+com.jieoz.lanmediawall.player.pair.PairUriTest::derived_mode_carries_dk_and_id_never_psk
+com.jieoz.lanmediawall.player.pair.PairUriTest::derived_optional_broker_key_bk_parsed
+com.jieoz.lanmediawall.player.pair.PairUriTest::derived_with_stray_psk_still_drops_psk_when_dk_present
+com.jieoz.lanmediawall.player.pair.PairUriTest::global_mode_carries_psk_no_derived_fields
+com.jieoz.lanmediawall.player.pair.PairUriTest::missing_key_mode_defaults_to_global
+com.jieoz.lanmediawall.player.pair.PairUriTest::non_pair_uri_rejected
+com.jieoz.lanmediawall.player.pair.PairUriTest::open_mode_carries_no_key_material
+com.jieoz.lanmediawall.player.pair.PairUriTest::unknown_params_ignored_and_chinese_name_decoded
+com.jieoz.lanmediawall.player.sync.CarouselSyncPolicyTest::ALL wraps at end
+com.jieoz.lanmediawall.player.sync.CarouselSyncPolicyTest::NONE clamps at end
+com.jieoz.lanmediawall.player.sync.CarouselSyncPolicyTest::next play_at is current play_at plus duration
+com.jieoz.lanmediawall.player.sync.CarouselSyncPolicyTest::sync carousel only when multi-item ALL and playlist sync
+com.jieoz.lanmediawall.player.sync.CarouselSyncPolicyTest::unknown duration falls back to master now plus small buffer
+com.jieoz.lanmediawall.player.sync.ClockTest::offset_basic_symmetric
+com.jieoz.lanmediawall.player.sync.ClockTest::picks_minimum_rtt_sample
+com.jieoz.lanmediawall.player.sync.ClockTest::rejects_negative_rtt_samples
+com.jieoz.lanmediawall.player.sync.ClockTest::reset_clears_samples
+com.jieoz.lanmediawall.player.sync.ClockTest::to_local_folds_master_to_local
+com.jieoz.lanmediawall.player.sync.ClockTest::window_evicts_oldest
+com.jieoz.lanmediawall.player.sync.ContentClockTest::after play_at expected offset advances with elapsed
+com.jieoz.lanmediawall.player.sync.ContentClockTest::before play_at expected offset is the base seek
+com.jieoz.lanmediawall.player.sync.ContentClockTest::drift is actual minus expected
+com.jieoz.lanmediawall.player.sync.ContentClockTest::late start adds lateness onto a base seek
+com.jieoz.lanmediawall.player.sync.ContentClockTest::late start compensates by the lateness
+com.jieoz.lanmediawall.player.sync.ContentClockTest::late start on a loop wraps the compensated seek
+com.jieoz.lanmediawall.player.sync.ContentClockTest::loop wrap does not create false huge drift
+com.jieoz.lanmediawall.player.sync.ContentClockTest::loop wraps expected offset into range
+com.jieoz.lanmediawall.player.sync.ContentClockTest::non-loop clamps at duration
+com.jieoz.lanmediawall.player.sync.ContentClockTest::on-time start needs no correcting seek
+com.jieoz.lanmediawall.player.sync.ContentClockTest::small drift within tolerance needs no correction
+com.jieoz.lanmediawall.player.sync.ContentClockTest::sustained drift beyond tolerance needs correction
+com.jieoz.lanmediawall.player.sync.LoopBoundarySyncTest::lagging phase beyond tolerance seeks to master projection
+com.jieoz.lanmediawall.player.sync.LoopBoundarySyncTest::leading phase beyond tolerance seeks to master projection
+com.jieoz.lanmediawall.player.sync.LoopBoundarySyncTest::next boundary accounts for a nonzero initial seek
+com.jieoz.lanmediawall.player.sync.LoopBoundarySyncTest::small circular phase error at loop boundary does not seek
+com.jieoz.lanmediawall.player.sync.LoopBoundarySyncTest::unknown duration disables boundary scheduling and correction
+com.jieoz.lanmediawall.player.sync.PendingPreparePolicyTest::clear drops parked entry
+com.jieoz.lanmediawall.player.sync.PendingPreparePolicyTest::empty push_id is rejected not parked
+com.jieoz.lanmediawall.player.sync.PendingPreparePolicyTest::matching push_id is adoptable immediately
+com.jieoz.lanmediawall.player.sync.PendingPreparePolicyTest::missing playlist parks prepare
+com.jieoz.lanmediawall.player.sync.PendingPreparePolicyTest::newer park replaces older for same playlist identity
+com.jieoz.lanmediawall.player.sync.PendingPreparePolicyTest::parked prepare adopts when later playlist carries matching push_id
+com.jieoz.lanmediawall.player.sync.PendingPreparePolicyTest::playlist present but push_id not yet adopted parks prepare
+com.jieoz.lanmediawall.player.update.AndroidAuditOtaRegressionTest::AND08_twoUpdaterInstancesCannotEnterTheSameTransaction
+com.jieoz.lanmediawall.player.update.AndroidAuditOtaTransactionTest::AND08_cancelledServiceWorkCannotPublishOrInstallAndNextOwnerCanRetry
+com.jieoz.lanmediawall.player.update.AndroidAuditOtaTransactionTest::AND08_differentShaCannotResumeAnotherRequestsPart
+com.jieoz.lanmediawall.player.update.AndroidAuditOtaTransactionTest::AND08_startupDaemonReconcileSharesWholeTransactionGate
+com.jieoz.lanmediawall.player.update.AndroidAuditOtaTransactionTest::AND08_unknownInstallRetainsCanonicalBytesAndDuplicateReceipt
+com.jieoz.lanmediawall.player.update.AndroidAuditOtaTransactionTest::AND08_verifiedCandidateCannotBeReplacedBeforeFakeDaemonRead
+com.jieoz.lanmediawall.player.update.AppUpdaterLateSuccessTest::bounded so it cannot hang forever
+com.jieoz.lanmediawall.player.update.AppUpdaterLateSuccessTest::honest unknown when verification is unavailable
+com.jieoz.lanmediawall.player.update.AppUpdaterLateSuccessTest::late success when package manager reports the target version
+com.jieoz.lanmediawall.player.update.AppUpdaterLateSuccessTest::stage mapping keeps the breakpoint visible
+com.jieoz.lanmediawall.player.update.AppUpdaterLateSuccessTest::still failed when package manager keeps reporting the old version
+com.jieoz.lanmediawall.player.update.AppUpdaterLateSuccessTest::waits out dexopt instead of reading once
+com.jieoz.lanmediawall.player.update.AppUpdaterStageTest::daemon_asset_contract_is_fixed_and_fail_closed
+com.jieoz.lanmediawall.player.update.AppUpdaterStageTest::daemon_not_ready_maps_to_daemon_probe
+com.jieoz.lanmediawall.player.update.AppUpdaterStageTest::daemon_probe_takes_precedence_over_daemon_prefix
+com.jieoz.lanmediawall.player.update.AppUpdaterStageTest::http_and_no_body_map_to_download
+com.jieoz.lanmediawall.player.update.AppUpdaterStageTest::pm_failed_and_daemon_error_map_to_pm_install
+com.jieoz.lanmediawall.player.update.AppUpdaterStageTest::sha256_mismatch_maps_to_sha256
+com.jieoz.lanmediawall.player.update.AppUpdaterStageTest::staged_daemon_is_executable_before_legacy_daemon_probe
+com.jieoz.lanmediawall.player.update.AppUpdaterStageTest::unknown_reasons_fall_back_to_failed
+com.jieoz.lanmediawall.player.update.OtaInstallTimeoutTest::existing stage mapping is unchanged
+com.jieoz.lanmediawall.player.update.OtaInstallTimeoutTest::install budget covers observed daemon install latency
+com.jieoz.lanmediawall.player.update.OtaInstallTimeoutTest::no reply maps to pm_install stage not a bare failed
+com.jieoz.lanmediawall.player.update.OtaInstallTimeoutTest::probe keeps the short budget
+com.jieoz.lanmediawall.player.update.OtaInstallTimeoutTest::unknown install state is not reported as ok
+com.jieoz.lanmediawall.player.update.RootDaemonProtocolTest::canonical_apk_path_is_single_fixed_file_under_cache_update
+com.jieoz.lanmediawall.player.update.RootDaemonProtocolTest::daemon_candidate_path_and_update_request_are_fixed_and_hash_only
+com.jieoz.lanmediawall.player.update.RootDaemonProtocolTest::daemon_update_reply_requires_verified_installed_state
+com.jieoz.lanmediawall.player.update.RootDaemonProtocolTest::daemon_update_request_rejects_non_sha256_argument
+com.jieoz.lanmediawall.player.update.RootDaemonProtocolTest::daemon_update_timeout_outlives_candidate_probe_budget
+com.jieoz.lanmediawall.player.update.RootDaemonProtocolTest::install_request_is_verb_space_path
+com.jieoz.lanmediawall.player.update.RootDaemonProtocolTest::install_response_ok_detected
+com.jieoz.lanmediawall.player.update.RootDaemonProtocolTest::parse_install_accepts_field_legacy_staged_reboot_pending_as_non_failure
+com.jieoz.lanmediawall.player.update.RootDaemonProtocolTest::parse_install_distinguishes_pm_legacy_and_failure
+com.jieoz.lanmediawall.player.update.RootDaemonProtocolTest::parse_install_requires_both_legacy_stage_and_reboot_markers
+com.jieoz.lanmediawall.player.update.RootDaemonProtocolTest::parse_probe_ready_requires_ready_prefix_and_euid0
+com.jieoz.lanmediawall.player.update.RootDaemonProtocolTest::parse_probe_rejects_blank
+com.jieoz.lanmediawall.player.update.RootDaemonProtocolTest::parse_probe_rejects_error_response
+com.jieoz.lanmediawall.player.update.RootDaemonProtocolTest::parse_probe_rejects_non_root_daemon
+com.jieoz.lanmediawall.player.update.RootDaemonProtocolTest::probe_request_is_bare_verb
+com.jieoz.lanmediawall.player.update.RootDaemonProtocolTest::reboot_request_is_bare_verb
+com.jieoz.lanmediawall.player.update.RootDaemonProtocolTest::restart_app_and_reboot_are_distinct_verbs
+com.jieoz.lanmediawall.player.update.RootDaemonProtocolTest::restart_app_request_is_bare_verb
+com.jieoz.lanmediawall.player.update.RootDaemonProtocolTest::socket_is_abstract_named
+com.jieoz.lanmediawall.player.update.RootInstallerTest::install_rejects_missing_apk_with_reason_and_log
+com.jieoz.lanmediawall.player.update.RootInstallerTest::install_rejects_non_canonical_path_with_reason_and_log
+com.jieoz.lanmediawall.player.update.RootInstallerTest::install_rejects_unknown_package_with_reason_and_log
+com.jieoz.lanmediawall.player.update.RootInstallerTest::install_result_ok_carries_detail
+com.jieoz.lanmediawall.player.update.StartupDaemonReconcilerTest::contains_exceptions_and_logs_the_real_type
+com.jieoz.lanmediawall.player.update.StartupDaemonReconcilerTest::reports_failure_without_retrying_in_same_service_instance
+com.jieoz.lanmediawall.player.update.StartupDaemonReconcilerTest::runs_reconcile_only_once_per_service_instance
+com.jieoz.lanmediawall.player.update.UpdateGuardTest::accepts_authenticated_and_newer
+com.jieoz.lanmediawall.player.update.UpdateGuardTest::accepts_broker_local_update_without_hmac
+com.jieoz.lanmediawall.player.update.UpdateGuardTest::accepts_local_p2p_direct_update_without_hmac
+com.jieoz.lanmediawall.player.update.UpdateGuardTest::accepts_uppercase_hex_sha256
+com.jieoz.lanmediawall.player.update.UpdateGuardTest::authed_false_for_empty_sig_optional
+com.jieoz.lanmediawall.player.update.UpdateGuardTest::authed_false_in_open_mode
+com.jieoz.lanmediawall.player.update.UpdateGuardTest::authed_true_when_required_and_signature_valid
+com.jieoz.lanmediawall.player.update.UpdateGuardTest::broker_local_still_rejects_non_newer_update
+com.jieoz.lanmediawall.player.update.UpdateGuardTest::broker_local_still_requires_url_and_sha256
+com.jieoz.lanmediawall.player.update.UpdateGuardTest::canonical_install_path_is_the_only_install_target
+com.jieoz.lanmediawall.player.update.UpdateGuardTest::rejects_bad_sha256_length
+com.jieoz.lanmediawall.player.update.UpdateGuardTest::rejects_blank_url
+com.jieoz.lanmediawall.player.update.UpdateGuardTest::rejects_downgrade
+com.jieoz.lanmediawall.player.update.UpdateGuardTest::rejects_missing_url
+com.jieoz.lanmediawall.player.update.UpdateGuardTest::rejects_missing_version_code
+com.jieoz.lanmediawall.player.update.UpdateGuardTest::rejects_non_hex_sha256
+com.jieoz.lanmediawall.player.update.UpdateGuardTest::rejects_open_frame_that_is_not_authenticated_p2p_or_configured_broker
+com.jieoz.lanmediawall.player.update.UpdateGuardTest::rejects_same_version
+com.jieoz.lanmediawall.player.update.UpdateGuardTest::rejects_unauthorized_frame
