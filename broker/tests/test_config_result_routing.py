@@ -86,21 +86,22 @@ def test_legacy_result_without_request_id_uses_single_target_bound_route(tmp_pat
     # The routing table key is not trusted as Player identity. Correlation must
     # use the authenticated target connection's ident on both reservation and
     # result lookup, even if a stale/alias key selected that connection.
-    hub.players = {"legacy-alias": player, "dev-b": attacker}
+    hub.players = {"legacy-alias": player, "dev-a": player, "dev-b": attacker}
 
-    request = {"type": "configure_device", "payload": {
-        "device_id": "legacy-alias", "volume": 40}}
+    # Transport commands still receive terminal results without request IDs.
+    request = {"type": "transport_configure", "payload": {
+        "device_id": "legacy-alias", "broker_host": "first"}}
     _run(hub._on_configure_device(controller, request))
     assert len(player.sent) == 1
 
-    competing = {"type": "configure_device", "payload": {
-        "device_id": "legacy-alias", "volume": 41}}
+    competing = {"type": "transport_configure", "payload": {
+        "device_id": "legacy-alias", "broker_host": "second"}}
     _run(hub._on_configure_device(observer, competing))
-    assert len(player.sent) == 1, "legacy no-ID requests must serialize per Player"
+    assert len(player.sent) == 1, "legacy transport requests must serialize per Player"
 
     result = {"type": "config_patch_result", "payload": {
         "device_id": "spoofed", "ok": True, "revision": 8,
-        "applied": {"volume": 40}}}
+        "applied": {"broker_host": "first"}}}
     _run(hub._on_config_result(attacker, result))
     assert controller.sent == []
 
