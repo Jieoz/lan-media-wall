@@ -51,6 +51,7 @@ def test_promotion_downloads_only_named_deliverables():
 def test_windows_lane_runs_native_pipe_and_validates_zero_skips():
     steps = workflows('windows-build.yml')['jobs']['build']['steps']
     run = next(s for s in steps if s.get('name') == 'Run native Windows player tests')['run']
-    assert '../scripts/tests/test_windows_native_pipe.py' in run
+    assert 'python -m pytest -q tests ' in run
+    assert '../scripts/tests/test_windows_native_pipe.py' not in run
     assert 'check_test_report.py junit' in run
     assert 'windows-player.xml' in run

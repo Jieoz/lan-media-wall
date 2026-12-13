@@ -1,7 +1,8 @@
 # LAN Media Wall — Android Player (被控端)
 
-> **当前正式版本：v1.19.14+1204。** 本版 Player 无运行逻辑或协议改动；统一版本随
-> Controller 路由安全修复发布。以下 v1.19.11 及更早内容为历史变更。
+> **当前版本：v1.19.15+1205。** 本版修复缓存路径与并发、损坏恢复、音乐索引、
+> 时差重连、迁移回滚、图片暂停和状态回执，以及 OTA 事务隔离。
+> 详细变更见根目录 CHANGELOG。以下 v1.19.11 及更早内容为历史变更。
 >
 > **v1.19.11 — OTA `daemon:unreachable` 其实是客户端超时（本端为唯一改动方）：**
 > `install_daemon_send ... daemon_probe=ready` 之后 4010ms 报 `resp=unreachable`，而同机两次

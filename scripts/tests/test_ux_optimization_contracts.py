@@ -272,7 +272,10 @@ def test_broker_online_not_trusted_during_transport_migration() -> None:
     state = _read(WALL_STATE)
     assert "TransportMigrationWindow" in state
     assert "_transportMigration.isMigrating(d.deviceId)" in state
-    assert "trustBrokerOnline = d.online && !migrating" in state
+    # C03 strengthened the original migration guard: Broker online is never
+    # session proof in P2P mode. Preserve both predicates rather than pinning
+    # the superseded, weaker spelling.
+    assert "trustBrokerOnline = !isP2p && d.online && !migrating" in state
     # The unconditional override is gone.
     assert "phase: d.online ? LinkPhase.connected : phase," not in state
     # Every dispatch site opens the window; a live link observation closes it.

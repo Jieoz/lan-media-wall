@@ -145,7 +145,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          python -m pytest -q ../scripts/tests/test_windows_native_pipe.py --junitxml=../test-receipts/windows-player.xml
+          python -m pytest -q tests --junitxml=../test-receipts/windows-player.xml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python ../scripts/check_test_report.py junit ../test-receipts/windows-player.xml --output ../test-receipts/windows-summary.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

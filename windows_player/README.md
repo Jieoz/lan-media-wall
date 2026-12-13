@@ -1,7 +1,8 @@
 # LAN Media Wall — Windows 10 Player
 
-> **当前正式版本：v1.19.14+1204。** 本版 Windows Player 无运行逻辑或协议改动；
-> 统一版本随 Controller 路由安全修复发布。以下 v1.19.1 及更早内容为历史变更。
+> **当前版本：v1.19.15+1205。** 本版修复 transport 重建生命周期、缓存路径与有界
+> 下载、同内容别名、配对身份与认证、IPC 截止时间、磁盘缓存复用和分组一致性。
+> 详细变更见根目录 CHANGELOG。以下 v1.19.1 及更早内容为历史变更。
 >
 > **v1.19.1 — 显式 transport intent：** Windows Player 与 Android 对齐，持久化
 > `broker` / `auto` / `p2p`；`p2p` 不执行 Broker probe，配置回执和状态回读在旧链路
