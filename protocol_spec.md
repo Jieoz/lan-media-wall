@@ -429,12 +429,12 @@ items 内容变化才重建队列。重启后必须从持久化列表恢复该�
   "playlist_id":"pl-lobby-1","group_id":"lobby",
   "start_index":0,"seek_ms":0}}
 ```
-- **[v1.1]** broker 给本次同步会话分配 `prepare_id`(= 该 prepare 的 `msg_id`)，扇出给 group 的 prepare 帧 payload 里带上 `prepare_id` 与 `group_id`。
-- player 收到后：确认目标 item 已 `cache=ready`，预加载/seek 到位，**回 `ready`**(原样带回 `prepare_id` + `group_id`)。
+- Broker sets `prepare_id` and `sync_session_id` to the originating controller `prepare.msg_id`; the P2P coordinator sets both to its prepare envelope `msg_id`. The forwarded broker envelope may have a separate transport `msg_id`, while the payload session identity remains stable.
+- player 收到后：确认本次准备仍属于当前节目单和会话，目标 item 已缓存并校验，预加载/seek 到位，**回 `ready`**。
 ```json
-{"type":"ready","payload":{"device_id":"win-lobby-01","playlist_id":"pl-lobby-1","group_id":"lobby","prepare_id":"<echo>","ready":true}}
+{"type":"ready","payload":{"device_id":"win-lobby-01","playlist_id":"pl-lobby-1","group_id":"lobby","prepare_id":"<prepare.msg_id>","sync_session_id":"<prepare.msg_id>","ready":true}}
 ```
-- broker 按 `prepare_id` 精确匹配会话(不再靠"每组至多一个在途 prepare"的假设)，支持同组并发会话。`prepare_id` 缺失时回退按 `group_id`+`playlist_id` 匹配(向后兼容)。
+- broker 按 `prepare_id` 精确匹配会话(不再靠"每组至多一个在途 prepare"的假设)，支持同组并发会话。玩家不得用迟到的不同会话 `ready` 满足新会话。
 
 ### 9.2 `play_at` (broker→group，收齐 ready 后)
 - broker 收齐组内所有(在线)成员的 `ready`(或超时 2s 后对已就绪者)广播：
@@ -446,9 +446,9 @@ items 内容变化才重建队列。重启后必须从持久化列表恢复该�
   "play_at": 1750000003000   // broker 主时钟毫秒
 }}
 ```
-- 各 player 按 §8.2 折算，在本地目标时刻起播。
-- Broker 必须为每次 prepare 注入稳定 `sync_session_id`，并在对应 `play_at` 原样携带；
-  P2P 协调端也遵守同一字段。老端忽略这些 additive 字段，保持只同步起播的旧行为。
+- 各 player 按 §8.2 折算，在本地目标时刻起播；只有仍与当前已接受会话、push 和节目单匹配的 `play_at` 才能消费预加载或写入恢复状态。
+- Broker sets `sync_session_id = prepare_id` to the originating controller `prepare` identity and carries it through the corresponding `play_at`; P2P uses the prepare envelope identity. The outgoing broker fanout envelope may have its own transport `msg_id`. P2P `ready` echoes the same payload identity, and `play_at` preserves it while using a fresh envelope `msg_id`.
+- `sync=false` 的独立即时播放可直接发送 `play_at`，不要求先有 `prepare`；停止、替换、清空或连接重建后不得接受旧的直接起播帧。老端可忽略新增身份字段，保持旧协议行为。
 - Player 可在 `status.loop_sync` 回报 `session_id`、`item_id`、`play_at`、
   `boundary_count`、`correction_count`、`drift_ms`、`expected_position_ms`、
   `tolerance_ms` 和 `mode`。该诊断不能代替真实画面验收。
@@ -598,11 +598,12 @@ lmw://pair?host=<ip>&port=<8770>&group=<gid>&mode=<open|optional|required>&psk=<
 
 ## 16. 关联 id 澄清(v1.2 — 三端实现反馈固化)
 
-实现 broker / windows_player / android player 时,三端独立反馈了同一组「同步会话关联」歧义。本节把**当前已验证的 fallback 行为固化为正式契约**,并把**显式 id 列为可选推荐**。全部向后兼容,旧端无需改动。
+实现 broker / players / controller 时发现早期文字把 fallback 描述得过宽。本节更新为当前合同：新端同步播放强制使用显式会话身份；没有身份的旧帧只按旧端兼容规则处理，不可满足或复活新端已撤销的会话。
 
 ### 16.1 `prepare` ↔ `ready` ↔ `play_at` 会话关联
-- **正式契约(fallback,各端已实现并通过测试)**:一个同步会话由 `group_id` + `playlist_id` 唯一标识;broker 以「每组同一时刻至多一个在途 `prepare`」为前提,用 `group_id` 匹配 `ready`,用 `group_id`+`playlist_id` 关联 `play_at`。设备在 `prepare`→`ready` 之间不得切组。
-- **可选推荐(未来收紧并发能力时启用)**:broker 在 fanout `prepare` 前注入 `prepare_id`(= 该 prepare 的 `msg_id`):`p = {**p, "prepare_id": env["msg_id"]}`;players 收到后在 `ready` 中回显 `prepare_id`。携带时 broker 优先按 `prepare_id` 精确匹配,缺失时回落到 `group_id` 匹配。启用后可支持「每组多个并发 prepare」。
+- **Current contract**: `prepare_id` and `sync_session_id` identify the originating `prepare` (`prepare.msg_id` from the controller, or the P2P prepare envelope `msg_id`); `ready` echoes them and the corresponding `play_at` preserves `sync_session_id`.
+- 玩家停止、清空、替换节目单、前进/后退或重建 transport 时撤销本地未消费的准备和计划起播。被撤销的会话不得通过迟到 READY、超时、重连或历史节目单重新触发。
+- `sync=false` 直接即时起播不经过握手；只有在未被后续 stop/replace/clear/transport generation 撤销时才接受。
 
 ### 16.2 `time_sync_ack` 关联(同毫秒 `t1` 碰撞)
 - **正式契约(fallback)**:`time_sync_ack.payload = {t1(echo), t2, t3}`,客户端按回显的 `t1` 关联请求。
@@ -785,7 +786,7 @@ v1.4 引入显式分组管理命令(controller→broker),broker 侧落到注册�
 {"type":"config_patch_result","payload":{"device_id":"and-hall-03","request_id":"cfg-...","ok":true,"conflict":false,"revision":8,"applied":{"volume":70},"rejected":[],"pending":{},"requires_restart":false}}
 ```
 
-`rejected` 元素为 `{field,reason}`，常见 reason 为 `conflict`、`unknown_field`、`high_risk_transport`、`high_risk_secret`、`invalid_value`、`unsigned_frame`。Broker 和 P2P 均必须把该帧交给控制端；不允许只日志记录后丢弃。带 `request_id` 的结果按请求键绑定原控制端；兼容旧版无 ID 请求时，Broker 必须按目标 Player 串行维护唯一的临时关联，并仍以已认证 Player 身份校验后单播，不得广播。
+`rejected` 元素为 `{field,reason}`，常见 reason 为 `conflict`、`unknown_field`、`high_risk_transport`、`high_risk_secret`、`invalid_value`、`unsigned_frame`。Broker 和 P2P 均必须把该帧交给控制端；不允许只日志记录后丢弃。带 `request_id` 的结果按请求键绑定原控制端；旧版无 ID 的安全配置仍可转发和应用，但不建立伪造的回执关联，也不把无 ID 的晚到结果归给另一条现代请求。无法得到可靠回执时控制端不得显示已确认。
 
 ## 20. 本地媒体上传 (A + B) — 补齐"图片视频不能上传本地"
 
@@ -849,8 +850,8 @@ v1.4 引入显式分组管理命令(controller→broker),broker 侧落到注册�
 
 > 以上 group 管理与 configure_device 均为 controller→broker(configure_device 再转发 player)；
 > 带 `request_id` 的 `config_patch_result` 必须由 Broker 绑定原控制端与目标 Player 后单播；
-> 旧版无 ID 请求按目标 Player 串行关联后同样单播。两者均不得广播，也不得接受其他
-> Player 伪造或重放终态回执；
+> 旧版无 ID 配置仅转发安全字段，不承诺结构化终态回执。两者均不得广播，也不得接受其他
+> Player 或已替换连接伪造、消费终态回执；
 > 媒体上传走 §20 的 HTTP 媒体端口,不经 WS 信封。
 
 # v1.5 增补 — 远程自更新 (update_app)

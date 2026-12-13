@@ -131,6 +131,39 @@ test/controller_scope_test.dart::P2P removal clears raw online only for the remo
 test/controller_scope_test.dart::P2P unicast cannot use stale job on a verified but offline player
 test/controller_scope_test.dart::P2P uses the same live group for playlist and prepare, barrier=false
 test/controller_scope_test.dart::P2P uses the same live group for playlist and prepare, barrier=true
+test/controller_scope_test.dart::R2 P2P C01 prepare envelope and play_at share one generation
+test/controller_scope_test.dart::R2 P2P C02 newer unicast retires only the overlapping ready vote
+test/controller_scope_test.dart::R2 P2P C02b old timeout cannot replay a superseded ready vote
+test/controller_scope_test.dart::R2 P2P C03 same job replay cannot complete a newer group barrier
+test/controller_scope_test.dart::R2 P2P C04 READY rejects conflicting group_id
+test/controller_scope_test.dart::R2 P2P C04 READY rejects conflicting playlist_id
+test/controller_scope_test.dart::R2 P2P C04 READY rejects conflicting push_id
+test/controller_scope_test.dart::R2 P2P C04 READY rejects conflicting sync_session_id
+test/controller_scope_test.dart::R2 P2P C05 stop then reprepare rejects delayed READY and old timeout
+test/controller_scope_test.dart::R2 P2P C06 ready sibling starts immediately on disconnect
+test/controller_scope_test.dart::R2 P2P C06 ready sibling starts immediately on music
+test/controller_scope_test.dart::R2 P2P C06 ready sibling starts immediately on offline
+test/controller_scope_test.dart::R2 P2P C06 ready sibling starts immediately on regroup
+test/controller_scope_test.dart::R2 P2P C06 ready sibling starts immediately on replace
+test/controller_scope_test.dart::R2 P2P C06 ready sibling starts immediately on standby
+test/controller_scope_test.dart::R2 P2P C06 ready sibling starts immediately on stop
+test/controller_scope_test.dart::R2 P2P C06 ready sibling starts immediately on supersede
+test/controller_scope_test.dart::R2 P2P C07 removing all links together cannot fire an intermediate survivor
+test/controller_scope_test.dart::R2 P2P C08 music excluded from visual group and unicast prepare
+test/controller_scope_test.dart::R2 P2P C08 standby excluded from visual group and unicast prepare
+test/controller_scope_test.dart::R2 P2P C09 nonvisual peer without a job cannot block ordinary prepare
+test/controller_scope_test.dart::R2 P2P C09b leaving visual mode invalidates an already collected vote
+test/controller_scope_test.dart::R2 P2P C10 unicast reads the current group again after confirmation
+test/controller_scope_test.dart::R2 P2P C11 cold append and play keeps adopted identity, active_playlist=false
+test/controller_scope_test.dart::R2 P2P C11 cold append and play keeps adopted identity, active_playlist=true
+test/controller_scope_test.dart::R2 P2P C12 append and play sends nothing on blank at confirmation
+test/controller_scope_test.dart::R2 P2P C12 append and play sends nothing on conflict at confirmation
+test/controller_scope_test.dart::R2 P2P C12 append and play sends nothing on missing at confirmation
+test/controller_scope_test.dart::R2 P2P C12 append and play sends nothing on music at confirmation
+test/controller_scope_test.dart::R2 P2P C12 append and play sends nothing on noPlaylist at confirmation
+test/controller_scope_test.dart::R2 P2P C12 append and play sends nothing on offline at confirmation
+test/controller_scope_test.dart::R2 P2P C12 append and play sends nothing on otherPush at confirmation
+test/controller_scope_test.dart::R2 P2P C13 cache-only append needs no adopted play identity
 test/controller_scope_test.dart::blank device ID cannot turn playlist, barrier or stop into group dispatch
 test/controller_scope_test.dart::broker disconnect drops online status until a fresh wall arrives
 test/controller_scope_test.dart::broker stop has one explicit scope and never uses a broadcast fallback

@@ -5,26 +5,24 @@ and the existing `broker/` + `windows_player/`. None block the Android player
 (it is spec-compliant and degrades gracefully), but they affect cross-end v1.1
 behavior and are worth a look on the broker side.
 
-## 1. broker does not inject `prepare_id` into the forwarded `prepare` (§9.1)
+## 1. Session identity (`prepare` → `ready` → `play_at`)
 
-`protocol_spec.md` §9.1 [v1.1] says the broker assigns `prepare_id` (= the
-prepare's `msg_id`) and includes it in the prepare frame fanned out to the
-group. In `broker/broker.py::_on_prepare`, the forward is:
+R2 now receives the broker's explicit `prepare_id` and `sync_session_id`,
+echoes both in `ready`, and rejects a late `play_at` unless its playlist,
+push and current prepare session still match. P2P uses the same identity rule.
+The legacy group/playlist fallback remains only for frames from older senders.
 
-```python
-fwd = self.make_env("prepare", p, f"group:{group_id}")
-```
+The broker's forwarded envelope can have a new transport `msg_id`; the payload
+IDs identify the originating controller `prepare` session. This distinction is
+intentional and is covered by the cross-end contract tests.
 
-i.e. it forwards the controller's original payload `p` unchanged, which has no
-`prepare_id`. So players receive `prepare` **without** `prepare_id`.
+## 2. Connection and cancellation ownership
 
-- Android impact: none — we echo `prepare_id` back when present and the broker
-  matches by `group_id`+`playlist_id` otherwise (the documented fallback). But
-  the concurrent-session-by-prepare_id feature is effectively inactive until the
-  broker injects it. Suggest: `p = {**p, "prepare_id": env["msg_id"]}` before
-  fanout, and use it in `sync.start(...)` / `_on_ready` matching.
+A transport rebuild retires the old prepare and binds asynchronous replies to
+the originating link. Stop, clear, replacement, navigation and cancellation
+also invalidate the pending start before persistence can be updated.
 
-## 2. `time_sync_ack` omits `req_msg_id` (§8.1 v1.1)
+## 3. `time_sync_ack` omits `req_msg_id` (§8.1 v1.1)
 
 §8.1 [v1.1] specifies the broker echo `req_msg_id` (the original `time_sync`
 `msg_id`) in `time_sync_ack.payload` to disambiguate same-millisecond `t1`
@@ -32,23 +30,15 @@ collisions. `broker/clock.py::build_time_sync_ack_payload` returns only
 `{t1,t2,t3}`.
 
 - Android impact: none in practice — we correlate by `t1` (the documented
-  backward-compatible fallback), same as `windows_player`. Flagging only so the
-  v1.1 `req_msg_id` path can be completed broker-side if same-ms collisions are
-  ever a concern at 30 players × 30s cadence.
-
-## 3. `ready` matching uses group only, not `prepare_id` (§9.1)
-
-`broker/broker.py::_on_ready` resolves the session via the player's
-`group_id` (`self.sync.on_ready(group_id, device_id)`), not the echoed
-`prepare_id`. Consistent with #1 (no prepare_id is in flight). Same suggestion:
-once prepare_id is injected, key the ready-collection session on it to support
-concurrent same-group sessions as §9.1 intends.
+  backward-compatible fallback), same as `windows_player`. This remains a
+  non-blocking additive follow-up if same-ms collisions become a concern.
 
 ---
 
-These are consistency/feature-completeness items for the v1.1 additions, not
-correctness bugs for the current single-session-per-group flow. The Android
-player interoperates today via the documented fallbacks.
+The session-identity and cancellation items above are implemented and covered
+by the Android, Controller, Broker and Windows R2 regression suites. The
+remaining note is only the independent `time_sync_ack.req_msg_id` additive
+field, not a playback correctness blocker.
 
 ## 4. §17 derived keys (v1.3) — downlink verification gap when end holds no PSK
 

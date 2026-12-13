@@ -30,7 +30,7 @@ def baseline(root):
 
 
 def test_previous_release_matching_signer_and_increasing_build(tmp_path):
-    receipt = M.verify_previous_release(baseline(tmp_path), build=1205, candidate_version='1.19.15',
+    receipt = M.verify_previous_release(baseline(tmp_path), build=1206, candidate_version='1.19.16',
         expected_cert_sha256=CERT, aapt2='aapt2', apksigner='apksigner', runner=runner)
     assert receipt['tag'] == 'v1.19.14'
     assert receipt['build'] == 1204
@@ -40,7 +40,7 @@ def test_previous_release_matching_signer_and_increasing_build(tmp_path):
 @pytest.mark.parametrize('build', [1203, 1204])
 def test_previous_release_rejects_nonincreasing_build(tmp_path, build):
     with pytest.raises(ValueError, match='strictly greater'):
-        M.verify_previous_release(baseline(tmp_path), build=build, candidate_version='1.19.15',
+        M.verify_previous_release(baseline(tmp_path), build=build, candidate_version='1.19.16',
             expected_cert_sha256=CERT, aapt2='aapt2', apksigner='apksigner', runner=runner)
 
 
@@ -53,19 +53,19 @@ def test_previous_release_rejects_rotated_signer_for_either_role(tmp_path, role)
             out.stdout = out.stdout.replace(CERT, 'CD'*32)
         return out
     with pytest.raises(ValueError, match='signer certificate'):
-        M.verify_previous_release(baseline(tmp_path), build=1205, candidate_version='1.19.15',
+        M.verify_previous_release(baseline(tmp_path), build=1206, candidate_version='1.19.16',
             expected_cert_sha256=CERT, aapt2='aapt2', apksigner='apksigner', runner=bad_runner)
 
 
 @pytest.mark.parametrize('version', ['1.19.14', '1.19.13'])
 def test_previous_release_rejects_nonincreasing_version(tmp_path, version):
     with pytest.raises(ValueError, match='newer than v1.19.14'):
-        M.verify_previous_release(baseline(tmp_path), build=1205, candidate_version=version,
+        M.verify_previous_release(baseline(tmp_path), build=1206, candidate_version=version,
             expected_cert_sha256=CERT, aapt2='aapt2', apksigner='apksigner', runner=runner)
 
 def test_previous_release_rejects_missing_apk(tmp_path):
     with pytest.raises(ValueError, match='previous release APK set'):
-        M.verify_previous_release(tmp_path, build=1205, candidate_version='1.19.15',
+        M.verify_previous_release(tmp_path, build=1206, candidate_version='1.19.16',
             expected_cert_sha256=CERT, aapt2='aapt2', apksigner='apksigner', runner=runner)
 
 
@@ -75,7 +75,7 @@ def test_previous_release_rejects_wrong_internal_version(tmp_path):
         out.stdout = out.stdout.replace("versionName='1.19.14'", "versionName='1.19.13'")
         return out
     with pytest.raises(ValueError, match='versionName/versionCode'):
-        M.verify_previous_release(baseline(tmp_path), build=1205, candidate_version='1.19.15',
+        M.verify_previous_release(baseline(tmp_path), build=1206, candidate_version='1.19.16',
             expected_cert_sha256=CERT, aapt2='aapt2', apksigner='apksigner', runner=bad)
 
 

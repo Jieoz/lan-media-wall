@@ -1,7 +1,7 @@
 # LAN Media Wall — Windows 10 Player
 
-> **当前版本：v1.19.15+1205。** 本版修复 transport 重建生命周期、缓存路径与有界
-> 下载、同内容别名、配对身份与认证、IPC 截止时间、磁盘缓存复用和分组一致性。
+> **候选版本：v1.19.16+1206。** 本版使旧预加载/计划起播在导航和控制操作后失效，
+> 并阻止停止期间返回的旧音乐 EOF 快照恢复播放。尚未作为正式 Release 发布。
 > 详细变更见根目录 CHANGELOG。以下 v1.19.1 及更早内容为历史变更。
 >
 > **v1.19.1 — 显式 transport intent：** Windows Player 与 Android 对齐，持久化
@@ -69,7 +69,7 @@ the player side of [`../protocol_spec.md`](../protocol_spec.md) v1.
 | §6.4 | ~5s frame screenshot → ≤320px JPEG → `thumb_meta` + binary frame | `thumbnailer.py` |
 | §7 | UDP 8772 discovery responder (`discover`→`announce`, signed) | `discovery.py` |
 | §8 | SNTP-style `time_sync` on connect + every 30s, min-rtt offset | `clock.py`, `websocket_client.py` |
-| §9.1–9.2 | three-way handshake: `prepare`→`ready` echoing `prepare_id/group_id`, `play_at` folded to local clock | `main.py` |
+| §9.1–9.2 | three-way handshake: `prepare`→`ready` echoing `prepare_id/sync_session_id/group_id`, `play_at` accepts only the current session and folds to local clock | `main.py` |
 | §9.3 | pause/resume/stop/next/prev/set_volume/set_mute/set_audio_master/assign_group | `main.py`, `mpv_controller.py` |
 | §10 | `ack`, `resume_last` (local last-task persistence) | `main.py`, `config.py` |
 | §11 | mpv borderless-fullscreen-ontop, black/placeholder when idle, taskbar hidden | `mpv_controller.py`, `kiosk_win.py` |
