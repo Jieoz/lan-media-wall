@@ -223,9 +223,12 @@ class Downloader:
         """Drop cache-index rows whose physical blob was just deleted, so no
         entry keeps pointing at a removed file (design §4.2 step 6)."""
         with self._lock:
-            for iid in item_ids:
+            removed = set(item_ids)
+            for iid in removed:
                 self._entries.pop(iid, None)
-                self._threads.pop(iid, None)
+            # Worker keys are pool slots, independent of media identifiers.
+            self._aliases = {alias: leader for alias, leader in self._aliases.items()
+                             if alias not in removed and leader not in removed}
         self._notify()
 
     def delete_ready_path_if_idle(self, path: Path) -> bool:
@@ -270,6 +273,7 @@ class Downloader:
                     return
             for leader, entry in self._entries.items():
                 if (entry.path == target and leader != item_id and
+                        entry.state in ('pending', 'downloading', 'verifying', 'retrying') and
                         (leader in self._active or any(q['item_id'] == leader
                          for q in self._pending + self._backlog))):
                     self._aliases[item_id] = leader
@@ -511,9 +515,13 @@ class Downloader:
                 entry.state = "ready"
                 entry.progress = 100
                 entry.path = target
-                for alias, leader in self._aliases.items():
+                for alias, leader in list(self._aliases.items()):
                     if leader == item_id:
-                        expected = self._entries[alias].expected_size
+                        del self._aliases[alias]
+                        follower = self._entries.get(alias)
+                        if follower is None or follower.path != target:
+                            continue
+                        expected = follower.expected_size
                         valid = expected is None or expected == downloaded
                         self._entries[alias] = CacheEntry(
                             alias, state='ready' if valid else 'error',
@@ -530,10 +538,12 @@ class Downloader:
             e = self._entries.setdefault(item_id, CacheEntry(item_id=item_id))
             for k, v in kw.items():
                 setattr(e, k, v)
-            for alias, leader in self._aliases.items():
+            for alias, leader in list(self._aliases.items()):
                 if leader == item_id and alias in self._entries:
                     for k, v in kw.items():
                         setattr(self._entries[alias], k, v)
+                    if e.state == 'error':
+                        del self._aliases[alias]
         self._notify()
 
     def _fail(self, item_id: str, err: str) -> None:

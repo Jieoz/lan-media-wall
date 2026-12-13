@@ -193,6 +193,17 @@ def test_win04_content_alias_single_flight(tmp_path, monkeypatch):
         while not all(d.is_ready(i['item_id']) for i in items) and time.monotonic()<deadline: time.sleep(.01)
         assert calls==[1]
         assert all(d.is_ready(i['item_id']) for i in items), d.cache_status()
+        with d._condition:
+            assert d._condition.wait_for(lambda: not d._active, timeout=2)
+        target = d.ready_path('alias-a')
+        assert target is not None and d.delete_ready_path_if_idle(target)
+        d.prune_entries(['alias-a', 'alias-b'])
+        d.prefetch(items[:1])
+        with d._condition:
+            assert d._condition.wait_for(lambda: not d._active and not d._pending, timeout=2)
+        assert d.cache_status() == {'alias-a': 'ready'}
+        assert d.ready_path('alias-a') == target and target.read_bytes() == b'DATA'
+        assert calls == [1, 1]
     finally: release.set(); d.stop()
 
 

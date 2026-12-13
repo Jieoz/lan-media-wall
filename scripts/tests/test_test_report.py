@@ -19,6 +19,10 @@ SCRIPT = ROOT/'scripts/check_test_report.py'
     ('flutter', '{"type":"done","success":true}', False),
     ('flutter', '{"type":"error","error":"boom"}\n{"type":"done","success":true}', False),
     ('flutter', '{"type":"testDone","hidden":false,"skipped":false,"result":"success"}', False),
+    ('flutter', '\n[{"event":"test.startedProcess","params":{"vmServiceUri":null}}]\n\n{"type":"testDone","testID":1,"result":"success"}\n{"type":"done","success":true}', True),
+    ('flutter', '[{"event":"test.startedProcess"}]\n{"type":"done","success":true}', False),
+    ('flutter', '[{"event":"error"}]\n{"type":"testDone","testID":1,"result":"success"}\n{"type":"done","success":true}', False),
+    ('flutter', '{"type":"testDone","testID":1,"hidden":true,"result":"failure"}\n{"type":"testDone","testID":2,"result":"success"}\n{"type":"done","success":true}', False),
 ])
 def test_report_fail_closed(tmp_path, fmt, data, valid):
     p=tmp_path/'report'; p.write_text(data)

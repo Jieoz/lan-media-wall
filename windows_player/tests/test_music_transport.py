@@ -11,6 +11,7 @@ import asyncio
 import os
 import random
 import sys
+from unittest.mock import Mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -42,6 +43,8 @@ def player(tmp_path, items=("a", "b", "c"), shuffle=True):
     raw["state_dir"] = str(tmp_path / "state")
     raw["cache_dir"] = str(tmp_path / "cache")
     p = M.Player(C.Config(raw=raw))
+    # Playback tests observe scheduling without starting real HTTP retry workers.
+    p.downloader.prefetch = Mock(spec=p.downloader.prefetch)
     p.ws = FakeWs()
     p.mpv_calls = []
 
@@ -218,6 +221,7 @@ def test_content_change_still_replaces_and_restarts_the_queue(tmp_path):
         "shuffle": False,
     }, {"msg_id": "m2"}))
     assert p.music_queue.current in {"x", "y"}
+    p.downloader.prefetch.assert_called_once_with(p.music_playlist['items'])
     assert len([c for c in p.mpv_calls if c[0] == "loadfile"]) > loads_before
 
 
@@ -228,6 +232,7 @@ def test_shuffle_setting_survives_a_player_restart(tmp_path):
         "playlist_id": "music-1", "revision": 2,
         "items": [audio("a"), audio("b")], "shuffle": False,
     }, {"msg_id": "m3"}))
+    p.downloader.prefetch.assert_called_once_with(p.music_playlist['items'])
     assert p.music_queue.shuffle is False
 
     raw = dict(C.DEFAULTS)

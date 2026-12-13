@@ -2,6 +2,7 @@
 # Build genuine ARM32 ET_EXEC fixtures with the same NDK compiler/linker as the daemon.
 # The anchor must pass the real ship gate; an otherwise identical align=1 PT_TLS must fail it.
 set -euo pipefail
+trap 'echo "TLS fixture check failed on line $LINENO (exit $?)" >&2' ERR
 if [ "$#" -ne 2 ]; then
   echo "usage: $0 <armv7a-android-clang> <llvm-readelf>" >&2
   exit 2
@@ -40,9 +41,11 @@ ASM
   -o "$TMP/anchor-negative" "$TMP/start.S" "$TMP/underaligned.S"
 
 for fixture in anchor-positive anchor-negative; do
-  "$READELF" -W -h "$TMP/$fixture" | grep -Eq 'Class:[[:space:]]+ELF32'
-  "$READELF" -W -h "$TMP/$fixture" | grep -Eq 'Machine:[[:space:]]+ARM$'
-  "$READELF" -W -h "$TMP/$fixture" | grep -Eq 'Type:[[:space:]]+EXEC '
+  # Read to EOF before matching. An early grep -q exit can close LLVM's stdout.
+  "$READELF" -W -h "$TMP/$fixture" > "$TMP/$fixture.header"
+  grep -Eq 'Class:[[:space:]]+ELF32' "$TMP/$fixture.header"
+  grep -Eq 'Machine:[[:space:]]+ARM$' "$TMP/$fixture.header"
+  grep -Eq 'Type:[[:space:]]+EXEC ' "$TMP/$fixture.header"
 done
 positive_tls="$("$READELF" -W -l "$TMP/anchor-positive" | awk '$1=="TLS"{print $NF}')"
 negative_tls="$("$READELF" -W -l "$TMP/anchor-negative" | awk '$1=="TLS"{print $NF}')"

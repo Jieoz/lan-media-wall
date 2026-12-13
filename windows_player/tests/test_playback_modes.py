@@ -4,6 +4,7 @@ import asyncio
 import os
 import random
 import sys
+from unittest.mock import Mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -26,6 +27,7 @@ def player(tmp_path):
     raw["state_dir"] = str(tmp_path / "state")
     raw["cache_dir"] = str(tmp_path / "cache")
     p = M.Player(C.Config(raw=raw))
+    p.downloader.prefetch = Mock(spec=p.downloader.prefetch)
     p.ws = FakeWs()
     p.mpv_calls = []
 
@@ -81,6 +83,7 @@ def test_player_music_standby_restore_round_trip(tmp_path):
         "items": [audio("a"), audio("b")],
     }
     run(p._on_message("music_playlist", music, {"msg_id": "m-list"}))
+    p.downloader.prefetch.assert_called_once_with(music['items'])
     assert p.music_playlist["revision"] == 1
     assert p.state.music_playlist["playlist_id"] == "music-1"
     assert p.ws.sent[-1][0] == "music_playlist_result"

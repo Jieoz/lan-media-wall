@@ -55,3 +55,12 @@ def test_windows_lane_runs_native_pipe_and_validates_zero_skips():
     assert '../scripts/tests/test_windows_native_pipe.py' not in run
     assert 'check_test_report.py junit' in run
     assert 'windows-player.xml' in run
+
+
+def test_cold_runners_install_tooling_before_first_use():
+    win = workflows('windows-build.yml')['jobs']['controller']['steps']
+    flutter = next(i for i, step in enumerate(win) if step.get('uses', '').startswith('subosito/flutter-action@'))
+    assert any('choco install unzip' in step.get('run', '') for step in win[:flutter])
+    android = workflows('android-build.yml')['jobs']['build']['steps']
+    check = next(i for i, step in enumerate(android) if 'test_check_daemon_elf.sh' in step.get('run', ''))
+    assert any('python3 -m pip install pytest' in step.get('run', '') for step in android[:check])

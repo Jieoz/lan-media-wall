@@ -226,6 +226,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          trap 'echo "::error::Daemon asset build failed at line $LINENO (exit $?)"' ERR
           NDK_BIN="$(find "$ANDROID_HOME/ndk" -path '*/toolchains/llvm/prebuilt/linux-x86_64/bin' -type d | sort | tail -1)"
           test -n "$NDK_BIN"
           CC="$NDK_BIN/armv7a-linux-androideabi21-clang"
@@ -266,6 +267,10 @@ jobs:
             echo "::error::$APK signer mismatch"
             exit 1
           fi
+
+      - name: Install ELF regression test dependencies
+        if: steps.detect.outputs.present == 'true'
+        run: python3 -m pip install pytest
 
       - name: Test + build QZX root daemon (armv7, static)
         if: steps.detect.outputs.present == 'true'
