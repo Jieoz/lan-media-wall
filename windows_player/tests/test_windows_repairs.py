@@ -794,3 +794,294 @@ def test_win21_recovery_follows_successful_start(player, stage):
             assert p.state.last_task == saved
             assert p.play_state != "playing" and p._dwell_task is None
     asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("action", ["next", "prev"])
+@pytest.mark.parametrize("identified", [True, False], ids=["session", "legacy"])
+def test_win22_navigation_retires_prepared_start(player, action, identified):
+    async def scenario():
+        p = player()
+        job = await _visual(p, "video", "video", loop_mode="all", sync=identified)
+        first = {**job, "start_index": 0, "seek_ms": 850}
+        if identified:
+            first["sync_session_id"] = "A"
+        await p._on_message("prepare", first, {})
+        assert _ready(p) == [True]
+        await p._on_message(action, {}, {})
+        p.mpv.loadfile.assert_called_once_with("cache-1", "replace")
+        saved = dict(p.state.last_task)
+        assert saved["index"] == 1 and saved["seek_ms"] == 0
+        p.mpv.reset_mock()
+
+        await p._on_message("play_at", first, {})
+        if p._play_task:
+            await p._play_task
+        assert p.index == 1 and p.play_state == "playing"
+        assert C.PersistentState.load(p.cfg.state_dir).last_task == saved
+        assert p.mpv.mock_calls == []
+
+        # A fresh handshake for this same push must still work.
+        fresh = dict(first, sync_session_id="C")
+        await p._on_message("prepare", fresh, {})
+        await p._on_message("play_at", fresh, {})
+        await p._play_task
+        assert p.index == p.state.last_task["index"] == 0
+        p.mpv.set_pause.assert_called_once_with(False)
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("action", ["pause", "resume", "resume_last", "mode"])
+def test_win23_control_retires_prepared_start(player, action):
+    async def scenario():
+        p = player()
+        job = await _visual(p, "video", "video", sync=False)
+        await p._on_message("next", {}, {})
+        saved = dict(p.state.last_task)
+        first = dict(job, start_index=0, sync_session_id="A")
+        await p._on_message("prepare", first, {})
+        assert _ready(p) == [True]
+        if action == "mode":
+            await p._on_message("set_runtime_mode", {"mode": "standby"}, {})
+            await p._on_message("restore_runtime_mode", {}, {})
+        else:
+            await p._on_message(action, {}, {})
+        p.mpv.reset_mock()
+        await p._on_message("play_at", first, {})
+        if p._play_task:
+            await p._play_task
+        assert p.mpv.mock_calls == []
+        assert p.state.last_task == saved
+        assert p.play_state == ("paused" if action == "pause" else "playing")
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("bad", [{"sync_session_id": "old"}, {}, {"sync_session_id": ""}],
+                         ids=["stale", "missing", "empty"])
+def test_win24_p2p_only_matching_session_consumes_prime(player, bad):
+    async def scenario():
+        p = player()
+        job = await _visual(p, "video", sync=True, loop_mode="one")
+        # P2P prepare carries prepare_id. The coordinator echoes its value
+        # as sync_session_id on play_at, even for the very same media/seek.
+        for sid in ("old", "new"):
+            await p._on_message("prepare", dict(job, prepare_id=sid), {})
+        assert _ready(p) == [True, True]
+        assert [a[1]["prepare_id"] for a, _ in p.ws.sent if a[0] == "ready"] == ["old", "new"]
+        p.mpv.reset_mock()
+        await p._on_message("play_at", {**job, **bad}, {})
+        if p._play_task:
+            await p._play_task
+        assert p.mpv.mock_calls == [] and p.state.last_task is None
+
+        current = dict(job, sync_session_id="new")
+        await p._on_message("play_at", current, {})
+        await p._play_task
+        p.mpv.play_paused.assert_not_called()
+        p.mpv.set_pause.assert_called_once_with(False)
+        assert p._loop_sync["session_id"] == "new"
+        assert p.state.last_task["index"] == 0
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("case", ["orphan", "sync-direct", "sync-anonymous", "after-stop",
+                                  "downgrade", "empty-id"])
+def test_win25_no_session_downgrade(player, case):
+    async def scenario():
+        p = player()
+        job = await _visual(p, "video", sync=case.startswith("sync-"))
+        current = dict(job, prepare_id="new", sync_session_id="new")
+        if case in ("after-stop", "downgrade"):
+            await p._on_message("prepare", current, {})
+            assert _ready(p) == [True]
+            if case == "after-stop":
+                await p._on_message("stop", {}, {})
+        if case in ("sync-anonymous", "after-stop", "downgrade"):
+            await p._on_message("prepare", job, {})
+        invalid = job
+        if case == "orphan":
+            invalid = dict(job, sync_session_id="old")
+        if case == "empty-id":
+            invalid = dict(job, sync_session_id="", prepare_id="new")
+            await p._on_message("prepare", invalid, {})
+        p.mpv.reset_mock()
+        await p._on_message("play_at", invalid, {})
+        if p._play_task:
+            await p._play_task
+        assert p.mpv.mock_calls == [] and p.state.last_task is None
+        if case == "downgrade":
+            await p._on_message("play_at", dict(job, sync_session_id="new"), {})
+            await p._play_task
+            p.mpv.set_pause.assert_called_once_with(False)
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("action", ["next", "prev"])
+def test_win28_navigation_rejects_retired_session_stop(player, action):
+    async def scenario():
+        p = player()
+        job = await _visual(p, "video", "video", loop_mode="all", sync=True)
+        old = dict(job, sync_session_id="old")
+        await p._on_message("prepare", dict(old, prepare_id="old"), {})
+        assert _ready(p) == [True]
+        await p._on_message(action, {}, {})
+        await p._on_message("stop", old, {})
+        assert p.play_state == "playing" and p.state.last_task["index"] == 1
+        p.mpv.stop.assert_not_called()
+        await p._on_message("stop", job, {})
+        assert p.play_state == "idle" and p.state.last_task is None
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("stage", ["direct", "cache"])
+def test_win29_navigation_cancels_waiting_start(player, monkeypatch, stage):
+    async def scenario():
+        p = player()
+        job = await _visual(p, "video", "video", sync=False)
+        first = dict(job, start_index=0)
+        timers = _timers(monkeypatch)
+        cached = p.downloader.ready_path
+        if stage == "cache":
+            p.downloader.ready_path = lambda iid: None if iid == "0" else cached(iid)
+            await p._on_message("prepare", dict(first, prefetch=True, prepare_id="A"), {})
+            waiting = p._barrier_task
+        else:
+            monkeypatch.setattr(M, "now_ms", lambda: 0)
+            await p._on_message("play_at", dict(first, play_at=1000), {})
+            waiting = p._play_task
+        _, release = await timers.get()
+        await p._on_message("next", {}, {})
+        monkeypatch.setattr(M, "now_ms", lambda: 1000)
+        p.downloader.ready_path = cached
+        p.mpv.reset_mock()
+        release.set()
+        await asyncio.gather(waiting, return_exceptions=True)
+        await p._on_message("play_at", first, {})
+        if p._play_task is not None and p._play_task is not waiting:
+            await p._play_task
+        assert p.mpv.mock_calls == [] and _ready(p) == []
+        assert p.index == p.state.last_task["index"] == 1
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("bad", [{"prepare_id": "other"}, {"sync_session_id": None},
+                                 {"sync_session_id": "new", "prepare_id": "other"}],
+                         ids=["unexpected-id", "null", "conflict"])
+def test_win30_play_at_rejects_ambiguous_identity(player, bad):
+    async def scenario():
+        p = player()
+        job = await _visual(p, "video", sync=False)
+        current = dict(job, sync_session_id="new") if bad.get("sync_session_id") else job
+        await p._on_message("prepare", current, {})
+        assert _ready(p) == [True]
+        p.mpv.reset_mock()
+        await p._on_message("play_at", {**job, **bad}, {})
+        if p._play_task:
+            await p._play_task
+        assert p.mpv.mock_calls == [] and p.state.last_task is None
+        await p._on_message("play_at", current, {})
+        await p._play_task
+        p.mpv.set_pause.assert_called_once_with(False)
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+async def _music(p):
+    from unittest.mock import Mock
+    p.ws = Wire()
+    p.mpv = Mock()
+    p.downloader.prefetch = Mock()
+    items = [dict(item_id=i, type="audio", name=i, url=f"https://media.invalid/{i}.mp3")
+             for i in ("a", "b", "c")]
+    await p._on_message("music_playlist", dict(playlist_id="music", revision=1,
+                                                shuffle=False, items=items), {})
+    await p._on_message("set_runtime_mode", {"mode": "music"}, {})
+    await p._on_message("next", {}, {})
+    assert p.music_queue.current == "b" and p.music_queue.history_depth == 1
+    assert p.play_state == "playing"
+
+
+@pytest.mark.parametrize("case", ["eof", "load-failed", "stop-then-next"])
+def test_win26_stop_retires_music_snapshot(player, monkeypatch, case):
+    from unittest.mock import AsyncMock
+
+    async def scenario():
+        p = player()
+        await _music(p)
+        generation = p.mode_generation
+        timers = _timers(monkeypatch)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original = p._mpv
+
+        async def held(fn, *args, **kwargs):
+            if fn == "snapshot":
+                entered.set()
+                await release.wait()
+                return {"eof": True, "duration_ms": 0 if case == "load-failed" else 5000}
+            return await original(fn, *args, **kwargs)
+
+        p._mpv = held
+        worker = asyncio.create_task(p.eof_watch_loop())
+        try:
+            (await timers.get())[1].set()
+            await entered.wait()
+            await p._on_message("stop", {}, {})
+            assert p.play_state == "idle" and p.music_queue.current == "b"
+            assert p.music_queue.history_depth == 1
+            if case == "stop-then-next":
+                await p._on_message("next", {}, {})
+                assert p.music_queue.current == "c"
+            p.mpv.reset_mock()
+            advance = AsyncMock(wraps=p._advance)
+            monkeypatch.setattr(p, "_advance", advance)
+            release.set()
+            await timers.get()  # snapshot processed and watch loop polling again
+            advance.assert_not_awaited()
+            assert p.mpv.mock_calls == [] and not p.music_failures
+            assert p.mode_generation > generation
+            assert p.state.music_playlist == p.music_playlist
+            if case == "stop-then-next":
+                assert p.play_state == "playing" and p.music_queue.current == "c"
+            else:
+                assert p.play_state == "idle" and p.music_queue.current == "b"
+                assert p.music_queue.history_depth == 1
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("stage", ["loadfile", "set_loop_file"])
+def test_win27_stop_retires_music_eof_load(player, monkeypatch, stage):
+    async def scenario():
+        p = player()
+        await _music(p)
+        timers = _timers(monkeypatch)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original = p._mpv
+
+        async def held(fn, *args, **kwargs):
+            if fn == "snapshot":
+                return {"eof": True, "duration_ms": 5000}
+            result = await original(fn, *args, **kwargs)
+            if fn == stage:
+                entered.set()
+                await release.wait()
+            return result
+
+        p._mpv = held
+        worker = asyncio.create_task(p.eof_watch_loop())
+        try:
+            (await timers.get())[1].set()
+            await entered.wait()
+            assert p.music_queue.current == "c"
+            await p._on_message("stop", {}, {})
+            p.mpv.reset_mock()
+            release.set()
+            await timers.get()
+            assert p.mpv.mock_calls == []
+            assert p.play_state == "idle" and p.music_queue.current == "c"
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+    asyncio.run(asyncio.wait_for(scenario(), 3))
