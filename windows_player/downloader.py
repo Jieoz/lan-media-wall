@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -89,6 +90,7 @@ class CacheEntry:
     progress: int = 0        # 0–100
     error: str = ""
     path: Optional[Path] = None
+    expected_size: Optional[int] = None
 
     def status_value(self) -> str:
         """Render to the status.cache string form (§5.1 / §6.4).
@@ -115,8 +117,7 @@ class CacheEntry:
 
 
 class Downloader:
-    """Background, single-worker (per item) resumable downloader with a cache
-    map. Thread-safe for status reads."""
+    """Two bounded workers, 64 pending contents, shared content publication."""
 
     def __init__(self, cache_dir: Path, *,
                  on_change: Optional[Callable[[], None]] = None,
@@ -142,16 +143,38 @@ class Downloader:
         self._threads: Dict[str, threading.Thread] = {}
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._pending: List[Dict[str, Any]] = []
+        self._active: set[str] = set()
+        self._condition = threading.Condition(self._lock)
+        self._aliases: Dict[str, str] = {}
 
     # --- public API ---------------------------------------------------
     def local_path(self, item: Dict[str, Any]) -> Path:
         """Stable on-disk name. Prefer sha256 (content-addressed) so identical
         media de-dupes; fall back to item_id + extension."""
-        name = item.get("name", item["item_id"])
+        iid = str(item["item_id"])
+        name = item.get("name", iid)
+        for value in (iid, name):
+            if (not isinstance(value, str) or not value or
+                    re.search(r'[<>:"/\\|?*\x00-\x1f]', value) or
+                    value in ('.', '..') or value.endswith((' ', '.')) or
+                    re.match(r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)', value, re.I)):
+                raise ValueError("unsafe cache identifier")
         ext = os.path.splitext(name)[1] or ".bin"
         sha = item.get("sha256")
+        if sha and not re.fullmatch(r'[0-9a-fA-F]{64}', str(sha)):
+            raise ValueError("invalid sha256")
         stem = sha if sha else str(item["item_id"])
-        return self.cache_dir / f"{stem}{ext}"
+        target = self.cache_dir / f"{stem}{ext}"
+        self._check_write_path(target)
+        return target
+
+    def _check_write_path(self, path: Path) -> None:
+        if not self.owns_path(path) or path.is_symlink():
+            raise ValueError("unsafe cache path")
+        # Windows junctions/reparse points must not be followed for writes.
+        if path.exists() and getattr(path.lstat(), 'st_file_attributes', 0) & 0x400:
+            raise ValueError("cache reparse point")
 
     def owns_path(self, path) -> bool:
         """Fail closed unless *path* resolves inside the configured cache root."""
@@ -225,17 +248,41 @@ class Downloader:
             except OSError:
                 return False
 
-    def prefetch(self, items: List[Dict[str, Any]]) -> None:
-        """Queue a batch (§6.2). Already-ready items are skipped; others get a
-        background worker thread."""
+    def prefetch(self, items: List[Dict[str, Any]], *, priority: bool = False) -> None:
+        """Queue a batch; foreground prepare promotes pending work, never preempts IO."""
         for item in items:
-            self._ensure_entry_and_start(item)
+            try:
+                self._ensure_entry_and_start(item, priority=priority)
+            except ValueError:
+                self._fail(item['item_id'], 'unsafe-path')
 
-    def _ensure_entry_and_start(self, item: Dict[str, Any]) -> None:
+    def _ensure_entry_and_start(self, item: Dict[str, Any], *, priority=False) -> None:
         item_id = item["item_id"]
         target = self.local_path(item)
         with self._lock:
+            if self._stop.is_set() or item_id in self._active:
+                return
+            for queued in self._pending:
+                if queued['item_id'] == item_id:
+                    if priority:
+                        self._pending.remove(queued)
+                        self._pending.insert(0, queued)
+                    return
+            for leader, entry in self._entries.items():
+                if (entry.path == target and leader != item_id and
+                        (leader in self._active or any(q['item_id'] == leader for q in self._pending))):
+                    self._aliases[item_id] = leader
+                    self._entries[item_id] = CacheEntry(item_id=item_id, state=entry.state,
+                                                       path=target, progress=entry.progress,
+                                                       expected_size=item.get('size'))
+                    if priority:
+                        for queued in self._pending[:]:
+                            if queued['item_id'] == leader:
+                                self._pending.remove(queued)
+                                self._pending.insert(0, queued)
+                    return
             # already on disk and matching → mark ready without re-download
+            self._aliases.pop(item_id, None)
             entry = self._entries.get(item_id)
             if entry and entry.state in ("downloading", "verifying", "retrying"):
                 return  # in flight
@@ -245,19 +292,58 @@ class Downloader:
                 self._notify()
                 return
             self._entries[item_id] = CacheEntry(
-                item_id=item_id, state="pending", path=target)
-            t = threading.Thread(target=self._worker, args=(item,),
-                                 name=f"dl-{item_id}", daemon=True)
-            self._threads[item_id] = t
-        t.start()
+                item_id=item_id, state="pending", path=target,
+                expected_size=item.get('size'))
+            if len(self._pending) >= 64:
+                if not priority:
+                    self._entries[item_id].state = 'error'
+                    self._entries[item_id].error = 'queue-full'
+                    return
+                evicted = self._pending.pop()
+                self._entries[evicted['item_id']].state = 'error'
+                self._entries[evicted['item_id']].error = 'queue-full'
+            self._pending.insert(0 if priority else len(self._pending), dict(item))
+            if not self._threads:
+                for n in range(2):
+                    t = threading.Thread(target=self._consume, name=f'dl-worker-{n}', daemon=True)
+                    self._threads[str(n)] = t
+                    t.start()
+            self._condition.notify_all()
+
+    def _consume(self) -> None:
+        while not self._stop.is_set():
+            with self._condition:
+                self._condition.wait_for(lambda: self._pending or self._stop.is_set())
+                if self._stop.is_set():
+                    return
+                item = self._pending.pop(0)
+                self._active.add(item['item_id'])
+                self._entries[item['item_id']].state = 'downloading'
+            try:
+                self._worker(item)
+            finally:
+                with self._condition:
+                    self._active.discard(item['item_id'])
+                    self._condition.notify_all()
+
+    def restore_cached(self, items: List[Dict[str, Any]]) -> None:
+        """Rebuild only requested persisted entries; no network or directory scan."""
+        for item in items:
+            try:
+                target = self.local_path(item)
+                if (target.is_file() and self._quick_ok(target, item) and
+                        (not item.get('sha256') or
+                         sha256_file(target).lower() == str(item['sha256']).lower())):
+                    self._set(item['item_id'], state='ready', progress=100, path=target)
+            except (ValueError, OSError):
+                continue
 
     def _quick_ok(self, path: Path, item: Dict[str, Any]) -> bool:
         size = item.get("size")
         if size is not None and path.stat().st_size != size:
             return False
-        # if sha provided, trust a prior verified rename; size match is enough
-        # to avoid rehashing huge files every prefetch. Full hash happens on
-        # the download completion path.
+        # Fast reuse trusts a previously verified publish; process restart uses
+        # restore_cached to rehash before rebuilding the in-memory ready index.
         return True
 
     # --- worker -------------------------------------------------------
@@ -287,6 +373,8 @@ class Downloader:
         attempt = 0
         try:
             while not self._stop.is_set():
+                self._check_write_path(part)
+                self._check_write_path(target)
                 existing = part.stat().st_size if part.exists() else 0
                 headers = range_header(existing) or {}
                 try:
@@ -313,6 +401,18 @@ class Downloader:
                         clen_i = int(clen) if clen and clen.isdigit() else None
                         cr_total = parse_content_range_total(
                             resp.headers.get("Content-Range"))
+                        range_end = None
+                        if resp.status_code == 206:
+                            match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)',
+                                                 resp.headers.get('Content-Range', ''))
+                            if not match:
+                                self._fail(item_id, 'content-range')
+                                return
+                            start, range_end, range_total = map(int, match.groups())
+                            if (start != existing or range_end < start or range_end >= range_total or
+                                    (clen_i is not None and clen_i != range_end-start+1)):
+                                self._fail(item_id, 'content-range')
+                                return
                         total = expected_total(
                             existing, resp.status_code, clen_i, cr_total
                         ) or item.get("size")
@@ -321,6 +421,7 @@ class Downloader:
                                   progress=percent(downloaded, total),
                                   path=target)
                         mode = "ab" if existing else "wb"
+                        self._check_write_path(part)
                         with part.open(mode) as f:
                             for chunk in resp.iter_content(self.chunk_size):
                                 if self._stop.is_set():
@@ -348,6 +449,12 @@ class Downloader:
                                     self._retry_delay_s(attempt)):
                                 return
                             continue
+                        if range_end is not None and downloaded != range_end + 1:
+                            self._fail(item_id, 'content-range')
+                            return
+                        if total is not None and downloaded != total:
+                            self._fail(item_id, 'size-mismatch')
+                            return
                         break  # body complete → verify
                 except Exception as exc:
                     # Transport failure shares the same budget as 429/503.
@@ -368,6 +475,9 @@ class Downloader:
                 return
             # verify
             self._set(item_id, state="verifying")
+            if item.get('size') is not None and part.stat().st_size != item['size']:
+                self._fail(item_id, 'size-mismatch')
+                return
             sha = item.get("sha256")
             if sha:
                 actual = sha256_file(part)
@@ -380,10 +490,20 @@ class Downloader:
                 if entry is None or entry.state not in ("downloading", "verifying",
                                                        "retrying"):
                     return
+                self._check_write_path(part)
+                self._check_write_path(target)
                 part.replace(target)  # atomic publish under cleanup exclusion
                 entry.state = "ready"
                 entry.progress = 100
                 entry.path = target
+                for alias, leader in self._aliases.items():
+                    if leader == item_id:
+                        expected = self._entries[alias].expected_size
+                        valid = expected is None or expected == downloaded
+                        self._entries[alias] = CacheEntry(
+                            alias, state='ready' if valid else 'error',
+                            progress=100 if valid else 0, path=target,
+                            error='' if valid else 'size-mismatch', expected_size=expected)
             self._notify()
         except Exception as exc:  # unexpected non-transport failure
             if not self._stop.is_set():
@@ -395,6 +515,10 @@ class Downloader:
             e = self._entries.setdefault(item_id, CacheEntry(item_id=item_id))
             for k, v in kw.items():
                 setattr(e, k, v)
+            for alias, leader in self._aliases.items():
+                if leader == item_id and alias in self._entries:
+                    for k, v in kw.items():
+                        setattr(self._entries[alias], k, v)
         self._notify()
 
     def _fail(self, item_id: str, err: str) -> None:
@@ -409,3 +533,5 @@ class Downloader:
 
     def stop(self) -> None:
         self._stop.set()
+        with self._condition:
+            self._condition.notify_all()

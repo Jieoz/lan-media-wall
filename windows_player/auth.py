@@ -135,6 +135,7 @@ class AuthState:
                  device_key: Optional[bytes] = None,
                  verify_keys: Optional[Dict[str, bytes]] = None):
         self.mode = normalize_mode(mode)
+        self.minimum_mode = self.mode
         self.psk = psk if isinstance(psk, str) else ""
         self.key_mode = normalize_key_mode(key_mode)
         self.identity = identity
@@ -217,6 +218,8 @@ class AuthState:
         if mode is None:
             return False
         new = normalize_mode(mode)
+        if VALID_MODES.index(new) < VALID_MODES.index(self.minimum_mode):
+            return False
         if new != self.mode:
             self.mode = new
             return True
@@ -230,6 +233,8 @@ class AuthState:
         if key_mode is None:
             return False
         new = normalize_key_mode(key_mode)
+        if self.key_mode == KEY_MODE_DERIVED and new != KEY_MODE_DERIVED:
+            return False
         if new != self.key_mode:
             self.key_mode = new
             return True

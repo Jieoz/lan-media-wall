@@ -94,9 +94,9 @@ def test_cache_entry_status_rendering():
 
 def test_local_path_content_addressed(tmp_path):
     dl = D.Downloader(tmp_path)
-    item = {"item_id": "a1", "name": "promo.mp4", "sha256": "deadbeef"}
+    item = {"item_id": "a1", "name": "promo.mp4", "sha256": "deadbeef" * 8}
     p = dl.local_path(item)
-    assert p.name == "deadbeef.mp4"        # sha-stem + original ext
+    assert p.name == "deadbeef" * 8 + ".mp4"  # valid SHA stem + original ext
     item2 = {"item_id": "b2", "name": "clip.webm"}  # no sha
     assert dl.local_path(item2).name == "b2.webm"
 

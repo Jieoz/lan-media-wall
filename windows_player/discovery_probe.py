@@ -80,6 +80,7 @@ def probe_for_broker(
     port: int = DISCOVERY_PORT, timeout_s: float = DEFAULT_TIMEOUT_S,
     key_mode: str = envelope.KEY_MODE_GLOBAL,
     device_key: Optional[bytes] = None,
+    verify_keys: Optional[Dict[str, bytes]] = None,
 ) -> Optional[topology.BrokerFound]:
     """Broadcast a `discover` and collect `announce` replies for `timeout_s`.
 
@@ -121,6 +122,13 @@ def probe_for_broker(
             try:
                 reply = json.loads(raw.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
+                continue
+            resolver = None
+            if key_mode == envelope.KEY_MODE_DERIVED and not auth.has_usable_psk(psk):
+                resolver = lambda frm: (verify_keys or {}).get(frm)
+            ok, _ = envelope.verify(psk, reply, auth_mode=auth_mode,
+                                    key_mode=key_mode, key_resolver=resolver)
+            if not ok:
                 continue
             replies.append(reply)
             found = parse_announce(reply)

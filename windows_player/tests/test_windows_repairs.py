@@ -1,0 +1,270 @@
+"""Audit regressions: real entrypoints, inert network/OS seams only."""
+import asyncio
+import copy
+import hashlib
+import json
+import threading
+import time
+from pathlib import Path
+import pytest
+import config as C
+import main as M
+import downloader as D
+import envelope as E
+from clock import ClockSync
+from websocket_client import BrokerClient
+from p2p_server import P2PServer
+
+@pytest.fixture
+def player(tmp_path, monkeypatch):
+    monkeypatch.setattr(C, 'detect_ip', lambda *_: '127.0.0.1')
+    def make(**over):
+        raw=copy.deepcopy(C.DEFAULTS)
+        raw.update(state_dir=str(tmp_path/'state'), cache_dir=str(tmp_path/'cache'))
+        raw.update(over)
+        return M.Player(C.Config(raw=raw))
+    return make
+
+class Wire:
+    def __init__(self): self.sent=[]
+    async def send(self,*a,**kw): self.sent.append((a,kw))
+
+def test_win01_run_survives_rebuild(player):
+    async def scenario():
+        p=player(); transports=[]; shutdowns=[]
+        class Transport:
+            async def run(self): await asyncio.Event().wait()
+            async def stop(self): pass
+        def build(_):
+            t=Transport(); transports.append(t); return t
+        async def idle(): await asyncio.Event().wait()
+        async def noop(*a): pass
+        async def shutdown(): shutdowns.append(1)
+        p._discover_decision=lambda: None
+        p._build_transport=build
+        p.start_os_subsystems=lambda: None
+        p._restart_discovery_only=lambda: None
+        p._resume_last=noop
+        p.shutdown=shutdown
+        p.status_loop=p.thumbnail_loop=p.kiosk_loop=p.eof_watch_loop=idle
+        task=asyncio.create_task(p.run())
+        while p._ws_task is None: await asyncio.sleep(0)
+        try:
+            await p._rebuild_transport(); await asyncio.sleep(.02)
+            assert not task.done() and not shutdowns
+            assert len(transports)==2 and not p._ws_task.done()
+        finally:
+            task.cancel(); await asyncio.gather(task,return_exceptions=True)
+            if p._ws_task: p._ws_task.cancel(); await asyncio.gather(p._ws_task,return_exceptions=True)
+    asyncio.run(scenario())
+
+@pytest.mark.parametrize('iid,sha,name', [('../escaped',None,'x.mp4'), ('C:\\evil',None,'x'), ('a/b',None,'x'), ('safe','../bad','x'), ('safe','abcd','x'), ('safe',None,'x.mp4/evil'), ('CON',None,'x')])
+def test_win02_rejects_unsafe_download_paths(tmp_path, iid, sha, name):
+    d=D.Downloader(tmp_path/'cache')
+    item=dict(item_id=iid, sha256=sha, name=name, url='http://unused.invalid')
+    with pytest.raises(ValueError): d.local_path(item)
+
+
+def test_win02_rejects_symlink_part(tmp_path, monkeypatch):
+    d=D.Downloader(tmp_path/'cache',max_retry_attempts=0)
+    item=dict(item_id='safe', name='x.mp4', url='http://unused.invalid')
+    outside=tmp_path/'outside'; outside.write_bytes(b'original')
+    d.local_path(item).with_suffix('.mp4.part').symlink_to(outside)
+    class Response:
+        status_code=200; headers={'Content-Length':'4'}
+        def __enter__(self): return self
+        def __exit__(self,*a): pass
+        def iter_content(self,*a): yield b'DATA'
+    monkeypatch.setattr(D.requests,'get', lambda *a,**kw: Response())
+    d._worker(item)
+    assert outside.read_bytes()==b'original'
+    assert not d.is_ready('safe')
+
+
+def test_win03_bounded_workers_queue_and_priority(tmp_path, monkeypatch):
+    d=D.Downloader(tmp_path/'cache')
+    release=threading.Event(); started=[]
+    def worker(item):
+        started.append(item['item_id']); release.wait(2)
+    monkeypatch.setattr(d,'_worker',worker)
+    items=[dict(item_id=f'i{n}',url='http://unused.invalid') for n in range(100)]
+    try:
+        d.prefetch(items)
+        time.sleep(.03)
+        assert len(started)<=2
+        assert sum(e.state=='pending' for e in d._entries.values())<=64
+        d.prefetch([items[-1]], priority=True)
+        release.set()
+        deadline=time.monotonic()+2
+        while len(started)<3 and time.monotonic()<deadline: time.sleep(.01)
+        assert started[2]=='i99'
+    finally:
+        release.set(); d.stop()
+
+
+def test_win04_content_alias_single_flight(tmp_path, monkeypatch):
+    d=D.Downloader(tmp_path/'cache', max_retry_attempts=0)
+    release=threading.Event(); entered=threading.Event(); calls=[]
+    class Response:
+        status_code=200; headers={'Content-Length':'4'}
+        def __enter__(self): return self
+        def __exit__(self,*a): pass
+        def iter_content(self,*a):
+            entered.set(); release.wait(2); yield b'DATA'
+    def get(*a,**kw): calls.append(1); return Response()
+    monkeypatch.setattr(D.requests,'get',get)
+    sha=hashlib.sha256(b'DATA').hexdigest()
+    items=[dict(item_id=i,name='x.mp4',sha256=sha,size=4,url='http://unused.invalid') for i in ('alias-a','alias-b')]
+    try:
+        d.prefetch([items[0]]); assert entered.wait(1)
+        d.prefetch([items[1]]); time.sleep(.03)
+        release.set()
+        deadline=time.monotonic()+2
+        while not all(d.is_ready(i['item_id']) for i in items) and time.monotonic()<deadline: time.sleep(.01)
+        assert calls==[1]
+        assert all(d.is_ready(i['item_id']) for i in items), d.cache_status()
+    finally: release.set(); d.stop()
+
+
+def test_win04_alias_retains_its_own_size_contract(tmp_path,monkeypatch):
+    d=D.Downloader(tmp_path/'cache',max_retry_attempts=0)
+    release=threading.Event(); entered=threading.Event()
+    class Response:
+        status_code=200; headers={'Content-Length':'4'}
+        def __enter__(self): return self
+        def __exit__(self,*a): pass
+        def iter_content(self,*a): entered.set(); release.wait(1); yield b'DATA'
+    monkeypatch.setattr(D.requests,'get',lambda *a,**kw:Response())
+    sha=hashlib.sha256(b'DATA').hexdigest()
+    a=dict(item_id='a',name='x.mp4',url='http://unused.invalid',sha256=sha,size=4)
+    b=dict(a,item_id='b',size=8)
+    try:
+        d.prefetch([a]); assert entered.wait(1); d.prefetch([b]); release.set()
+        deadline=time.monotonic()+1
+        while not d.is_ready('a') and time.monotonic()<deadline: time.sleep(.01)
+        assert d.is_ready('a') and not d.is_ready('b')
+    finally: release.set(); d.stop()
+
+
+
+def test_win05_paired_identity_matches_wire_and_persisted_id(player):
+    async def scenario():
+        ident='player:paired-audit'; psk='test-key'
+        p=player(psk='',auth_mode='required',key_mode='derived',derived_key={'identity':ident,'device_key':E.derive_device_key(psk,ident).hex()})
+        client=BrokerClient('ws://unused.invalid',psk='',device_id=p.device_id,clock=p.clock,auth_state=p.auth)
+        client._ws=Wire(); client._connected.set()
+        await client.send('hello',{'device_id':p.device_id})
+        env=json.loads(client._ws.sent[0][0][0])
+        assert env['from']==ident
+        assert p.device_id==p.state.device_id==C.PersistentState.load(p.cfg.state_dir).device_id=='paired-audit'
+        assert E.verify(psk,env,key_mode='derived')[0]
+    asyncio.run(scenario())
+
+
+def test_win06_unsigned_welcome_cannot_downgrade(player):
+    async def scenario():
+        p=player(psk='test-key',auth_mode='required'); received=[]
+        async def handler(t,*a): received.append(t)
+        b=BrokerClient('ws://unused.invalid',psk=p.cfg.psk,device_id=p.device_id,clock=p.clock,auth_state=p.auth,on_message=handler)
+        for typ,payload in [('welcome',{'auth_mode':'open','key_mode':'global'}),('set_volume',{'volume':1})]:
+            await b._handle_text(json.dumps(E.build_envelope('',typ,'broker','all',payload,sign_frame=False)))
+        assert p.auth.mode=='required' and received==[]
+        await b._handle_text(json.dumps(E.build_envelope('test-key','welcome','broker','all',{'auth_mode':'open'})))
+        assert p.auth.mode=='required'
+    asyncio.run(scenario())
+
+
+def test_win07_forged_sig_cannot_rotate_via_p2p(player):
+    async def scenario():
+        p=player(psk='',auth_mode='open'); p.ws=Wire(); rebuilt=[]
+        async def rebuild(): rebuilt.append(1)
+        p._rebuild_transport=rebuild
+        server=P2PServer(psk='',device_id=p.device_id,group_id=p.group_id,clock=p.clock,auth_state=p.auth,on_message=p._on_message)
+        env=E.build_envelope('','rotate_device_key','controller:test','all',{'device_id':p.device_id,'psk':'forged-replacement'},sign_frame=False)
+        env['sig']='not-a-valid-hmac'
+        await server._handle_text(json.dumps(env)); await asyncio.sleep(0)
+        assert p.state.psk_override is None and not rebuilt
+    asyncio.run(scenario())
+
+
+def test_win08_pipe_timeout_releases_command_and_close(tmp_path, monkeypatch):
+    import mpv_controller as IPC
+    release=threading.Event(); outcomes=[]
+    class Pipe:
+        nonblocking=False
+        def fileno(self): return 7
+        def write(self,data): return len(data)
+        def flush(self): pass
+        def read(self,n):
+            if not self.nonblocking: release.wait(.25)
+            return b''
+        def close(self): pass
+    pipe=Pipe()
+    monkeypatch.setattr('builtins.open',lambda *a,**kw: pipe)
+    # OS seam marks the synchronous file handle PIPE_NOWAIT; no native claim.
+    monkeypatch.setattr(IPC,'_set_pipe_nonblocking',lambda p: setattr(p,'nonblocking',True),raising=False)
+    c=IPC.MpvController('unused'); c._connect_pipe()
+    def command():
+        try: c._command('get_property','idle-active',timeout=.02)
+        except IPC.MpvIPCError: outcomes.append('timeout')
+    t=threading.Thread(target=command); t.start(); t.join(.1)
+    try:
+        assert not t.is_alive() and outcomes==['timeout']
+        started=time.monotonic(); c.close(); assert time.monotonic()-started < .05
+    finally: release.set(); t.join(1)
+
+
+def test_win08_close_does_not_wait_for_command_lock():
+    from mpv_controller import MpvController
+    c=MpvController('unused')
+    c._lock.acquire(); done=threading.Event()
+    t=threading.Thread(target=lambda:(c.close(),done.set()))
+    t.start()
+    try: assert done.wait(.2)
+    finally: c._lock.release(); t.join(1)
+
+
+def test_win09_resume_reuses_verified_disk_cache(player):
+    async def scenario():
+        p=player(); data=b'DATA'
+        item=dict(item_id='offline',name='offline.mp4',type='video',sha256=hashlib.sha256(data).hexdigest(),size=4,url='http://unused.invalid/expired')
+        target=p.downloader.local_path(item); target.write_bytes(data)
+        p.state.store_playlist({'playlist_id':'offline','items':[item]})
+        p.state.set_last_task({'playlist_id':'offline','index':0})
+        calls=[]
+        async def mpv(fn,*a): calls.append((fn,a))
+        p._mpv=mpv
+        await p._resume_last()
+        assert ('loadfile',(str(target),'replace')) in calls
+        assert p.downloader.is_ready('offline')
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('size',[2,8])
+def test_win10_declared_size_exact_before_ready(tmp_path,monkeypatch,size):
+    d=D.Downloader(tmp_path/'cache',max_retry_attempts=0)
+    class Response:
+        status_code=200; headers={'Content-Length':'4'}
+        def __enter__(self): return self
+        def __exit__(self,*a): pass
+        def iter_content(self,*a): yield b'DATA'
+    monkeypatch.setattr(D.requests,'get',lambda *a,**kw:Response())
+    item=dict(item_id='size',name='x.mp4',url='http://unused.invalid',size=size)
+    d._worker(item)
+    assert not d.is_ready('size')
+    assert not d.local_path(item).exists()
+
+
+@pytest.mark.parametrize('handler', ['_h_assign_group','_h_configure_device'])
+def test_win11_regroup_reconnect_welcome_matches_status(player, handler):
+    async def scenario():
+        p=player(); server=P2PServer(psk='',device_id=p.device_id,group_id=p.group_id,clock=p.clock,auth_state=p.auth)
+        p.ws=server
+        await getattr(p,handler)({'device_id':p.device_id,'group_id':'new-group'}, {})
+        wire=Wire()
+        async def recv(): pass
+        server._recv_loop=recv
+        await server._handle_controller(wire)
+        welcomes=[json.loads(a[0]) for a,kw in wire.sent if isinstance(a[0],str) and json.loads(a[0])['type']=='welcome']
+        assert welcomes[-1]['payload']['group_id']==p.group_id==p.state.group_id=='new-group'
+    asyncio.run(scenario())

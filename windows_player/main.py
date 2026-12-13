@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional
 
 import config as config_mod
 import auth as auth_mod
+import envelope
 import topology as topology_mod
 import pairing as pairing_mod
 import playlist_ops as playlist_ops
@@ -100,6 +101,16 @@ class Player:
         self._apply_transport_state()
         self.loop: Optional[asyncio.AbstractEventLoop] = None
 
+        # Pairing is an explicit identity migration: dk is bound to this exact
+        # player identity. Persist before constructing either transport.
+        if cfg.key_mode == 'derived' and cfg.device_key is not None:
+            ident = cfg.identity
+            if (not ident or not ident.startswith('player:') or
+                    not ident[7:] or any(c.isspace() for c in ident)):
+                raise ValueError('derived pairing requires player identity')
+            if self.state.device_id != ident[7:]:
+                self.state.data['device_id'] = ident[7:]
+                self.state.save()
         self.device_id = self.state.device_id
         self.device_name = self.state.device_name(
             cfg.get("device", "name"))
@@ -259,7 +270,8 @@ class Player:
                     psk=self.cfg.psk, auth_mode=self.auth.mode,
                     device_id=self.device_id, timeout_s=timeout,
                     key_mode=self.auth.key_mode,
-                    device_key=self.auth.device_key)
+                    device_key=self.auth.device_key,
+                    verify_keys=self.auth.verify_keys)
             except Exception as exc:
                 log.warning("discovery probe failed (%s); using configured broker",
                             exc)
@@ -1084,7 +1096,7 @@ class Player:
                 elif prefetch_barrier:
                     # §21 栅栏:后台等缓存完成再回 ready,不阻塞事件循环。保留 task 引用,
                     # 否则 asyncio 可能在其运行前将其回收(fire-and-forget 陷阱)。
-                    self.downloader.prefetch([item])
+                    self.downloader.prefetch([item], priority=True)
                     self._barrier_task = asyncio.ensure_future(
                         self._await_cache_then_ready(
                             pid, prepare_id, group_id, item, seek_ms,
@@ -1092,7 +1104,7 @@ class Player:
                     return
                 else:
                     # 非栅栏路径:not cached yet — kick a fetch; report not-ready
-                    self.downloader.prefetch([item])
+                    self.downloader.prefetch([item], priority=True)
         await self.ws.send("ready", {
             "device_id": self.device_id,
             "playlist_id": pid,
@@ -1533,6 +1545,8 @@ class Player:
         gid = payload.get("group_id")
         if gid:
             self.group_id = gid
+            if P2PServer is not None and isinstance(self.ws, P2PServer):
+                self.ws.group_id = gid
             self.state.set_group_id(gid)
 
     # --- §19 configure_device ----------------------------------------
@@ -1582,6 +1596,8 @@ class Player:
         gid = payload.get("group_id")
         if isinstance(gid, str) and gid and gid != self.group_id:
             self.group_id = gid
+            if P2PServer is not None and isinstance(self.ws, P2PServer):
+                self.ws.group_id = gid
             self.state.set_group_id(gid)
             applied["group_id"] = gid
         vol = payload.get("volume")
@@ -1751,8 +1767,11 @@ class Player:
         if payload.get("device_id") != self.device_id:
             return
         request_id = payload.get("request_id")
-        sig = env.get("sig") if isinstance(env, dict) else None
-        if not sig:
+        trusted = self.auth.has_psk or bool(self.auth.verify_keys)
+        verified, _ = envelope.verify(
+            self.auth.psk, env, auth_mode='required',
+            key_mode=self.auth.verify_key_mode(), key_resolver=self.auth.verify_resolver())
+        if not trusted or not verified:
             await self.ws.send("config_patch_result", {
                 "request_id": request_id, "device_id": self.device_id,
                 "ok": False, "revision": self.state.config_revision, "applied": {},
@@ -1938,6 +1957,8 @@ class Player:
             self._apply_idle_screen()
             return
         if self.runtime_mode.current is PlaybackMode.MUSIC:
+            await asyncio.to_thread(self.downloader.restore_cached,
+                                    (self.music_playlist or {}).get('items', []))
             await self._play_next_music(self.mode_generation)
             return
         task = self.state.last_task
@@ -1957,6 +1978,9 @@ class Player:
             self.playlist = pl
             self.index = idx
         item = items[idx]
+        await asyncio.to_thread(self.downloader.restore_cached, [item])
+        if generation != self.mode_generation:
+            return
         path = self.downloader.ready_path(item["item_id"]) or item.get("url")
         if not path:
             self._apply_idle_screen()
@@ -2041,7 +2065,7 @@ class Player:
         await self._resume_last()
         self._ws_task = asyncio.create_task(self.ws.run(), name="ws")
         tasks = [
-            self._ws_task,
+            # The transport task is replaceable; it must not own run's lifetime.
             asyncio.create_task(self.status_loop(), name="status"),
             asyncio.create_task(self.thumbnail_loop(), name="thumb"),
             asyncio.create_task(self.kiosk_loop(), name="kiosk"),

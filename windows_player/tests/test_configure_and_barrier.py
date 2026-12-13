@@ -395,7 +395,7 @@ class _FakeDownloader:
         self._ready = set()
         self.prefetched = []
 
-    def prefetch(self, items):
+    def prefetch(self, items, *, priority=False):
         self.prefetched.extend(items)
 
     def is_ready(self, item_id):

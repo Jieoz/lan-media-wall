@@ -28,6 +28,21 @@ from typing import Any, Dict, List, Optional
 IS_WIN = sys.platform == "win32"
 
 
+def _set_pipe_nonblocking(pipe) -> None:
+    """Set PIPE_NOWAIT; never spawn unbounded blocked reader threads."""
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    fn = kernel.SetNamedPipeHandleState
+    fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD),
+                   ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD)]
+    fn.restype = wintypes.BOOL
+    mode = wintypes.DWORD(1)  # PIPE_READMODE_BYTE | PIPE_NOWAIT
+    if not fn(msvcrt.get_osfhandle(pipe.fileno()), ctypes.byref(mode), None, None):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def mpv_launch_args(ipc_path: str, *, idle_image: Optional[str] = None,
                     hwdec: Optional[str] = "auto-safe",
                     extra: Optional[List[str]] = None) -> List[str]:
@@ -124,47 +139,60 @@ class MpvController:
 
     def _connect_pipe(self) -> None:  # pragma: no cover - Windows only
         # Named pipes behave like files on Windows; open r+b binary.
-        self._pipe = open(self.ipc_path, "r+b", buffering=0)
+        pipe = open(self.ipc_path, "r+b", buffering=0)
+        try:
+            _set_pipe_nonblocking(pipe)
+        except Exception:
+            pipe.close()
+            raise
+        self._rbuf = b''
+        self._pipe = pipe
 
     @property
     def connected(self) -> bool:
         return self._sock is not None or self._pipe is not None
 
     def close(self) -> None:
-        with self._lock:
-            try:
-                if self._sock:
-                    self._sock.close()
-                if self._pipe:
-                    self._pipe.close()
-            except Exception:
-                pass
-            self._sock = None
-            self._pipe = None
+        # Recovery must not wait behind an in-flight IPC command. Detach first;
+        # the old command fails on the closed handle and releases its own lock.
+        sock, pipe = self._sock, self._pipe
+        self._sock = None
+        self._pipe = None
+        for handle in (sock, pipe):
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
 
     # --- low-level IO -------------------------------------------------
     def _write(self, data: bytes) -> None:
         if self._sock:
             self._sock.sendall(data)
         elif self._pipe:  # pragma: no cover - Windows only
-            self._pipe.write(data)
-            self._pipe.flush()
+            if self._pipe.write(data) != len(data):
+                raise MpvIPCError('ipc short write')
         else:
             raise MpvIPCError("not connected")
 
     def _readline(self, timeout: float) -> bytes:
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         while b"\n" not in self._rbuf:
-            if time.time() > deadline:
+            if time.monotonic() > deadline:
                 raise MpvIPCError("ipc read timeout")
             chunk = b""
             if self._sock:
                 try:
+                    self._sock.settimeout(max(.001, deadline-time.monotonic()))
                     chunk = self._sock.recv(65536)
                 except socket.timeout:
                     continue
             elif self._pipe:  # pragma: no cover - Windows only
-                chunk = self._pipe.read(65536) or b""
+                try:
+                    chunk = self._pipe.read(65536) or b""
+                except OSError as exc:
+                    if getattr(exc, 'winerror', None) != 232:
+                        raise MpvIPCError('ipc pipe read failed') from exc
             if not chunk:
                 time.sleep(0.01)
                 continue
@@ -174,15 +202,17 @@ class MpvController:
 
     def _command(self, *cmd: Any, timeout: float = 3.0) -> Any:
         """Send a command and wait for the matching request_id reply."""
-        with self._lock:
+        deadline = time.monotonic() + timeout
+        if not self._lock.acquire(timeout=max(0, timeout)):
+            raise MpvIPCError('ipc lock timeout')
+        try:
             self._req_id += 1
             rid = self._req_id
             msg = json.dumps({"command": list(cmd), "request_id": rid}) + "\n"
             self._write(msg.encode("utf-8"))
             # read until we see our reply (skip async events)
-            deadline = time.time() + timeout
-            while time.time() < deadline:
-                line = self._readline(max(0.1, deadline - time.time()))
+            while time.monotonic() < deadline:
+                line = self._readline(max(0.001, deadline - time.monotonic()))
                 if not line.strip():
                     continue
                 try:
@@ -194,6 +224,8 @@ class MpvController:
                         raise MpvIPCError(f"mpv error: {obj.get('error')} for {cmd}")
                     return obj.get("data")
             raise MpvIPCError(f"no reply for command {cmd}")
+        finally:
+            self._lock.release()
 
     # --- high-level controls (§9) ------------------------------------
     def set_property(self, name: str, value: Any) -> None:

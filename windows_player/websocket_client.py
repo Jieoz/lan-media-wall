@@ -151,16 +151,11 @@ class BrokerClient:
             env = json.loads(raw)
         except json.JSONDecodeError:
             return
-        # §13: a welcome may reveal the coordinator's auth_mode before we verify
-        # anything else. Peek the type so we can adopt the mode and verify this
-        # very frame under it (the broker is authoritative for the topology).
+        if not isinstance(env, dict):
+            return
+        # Authenticate under the existing trust policy, never the frame's claim.
         type_ = env.get("type")
         payload = env.get("payload", {}) if isinstance(env, dict) else {}
-        if type_ == "welcome" and isinstance(payload, dict):
-            if self.auth.adopt(payload.get("auth_mode")):
-                log.info("adopted auth_mode=%s from welcome", self.auth.mode)
-            if self.auth.adopt_key_mode(payload.get("key_mode")):
-                log.info("adopted key_mode=%s from welcome", self.auth.key_mode)
         ok, reason = envelope.verify(
             self.psk, env, replay=self._replay,
             first_connect=self._first_connect,
@@ -175,6 +170,9 @@ class BrokerClient:
             self._on_time_sync_ack(env, payload)
             return
         if type_ == "welcome":
+            if isinstance(payload, dict):
+                self.auth.adopt(payload.get('auth_mode'))
+                self.auth.adopt_key_mode(payload.get('key_mode'))
             # server_time is informational here; clock comes from time_sync.
             ok_op, why = self.auth.can_operate()
             if not ok_op:
