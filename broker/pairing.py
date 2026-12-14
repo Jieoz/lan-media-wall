@@ -25,7 +25,10 @@ import socket
 from typing import Optional
 from urllib.parse import parse_qs, quote, urlsplit
 
-import envelope
+if __package__:
+    from . import envelope
+else:
+    import envelope
 
 PAIR_SCHEME = "lmw"
 PAIR_HOST = "pair"

@@ -187,6 +187,7 @@ def test_transport_configure_persists_explicit_p2p_intent(tmp_path):
 
     async def _fake_rebuild():
         rebuilds.append(True)
+        return 42  # A successful rebuild returns its active generation.
 
     p._rebuild_transport = _fake_rebuild  # type: ignore[assignment]
 
@@ -211,6 +212,7 @@ def test_legacy_clear_without_mode_remains_auto_not_sticky_p2p(tmp_path):
 
     async def _fake_rebuild():
         rebuilds.append(p.state.transport_mode)
+        return 42  # None indicates failure and requires rollback.
 
     p._rebuild_transport = _fake_rebuild  # type: ignore[assignment]
     _run(p._h_transport_configure({

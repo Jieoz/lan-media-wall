@@ -101,6 +101,8 @@ class P2PServer:
 
         self._ws = None  # the single connected controller
         self._server = None
+        self.bound = asyncio.Event()
+        self.listening = False
         self._replay = envelope.ReplayCache()
         self._stop = asyncio.Event()
         self._send_lock = asyncio.Lock()
@@ -149,15 +151,19 @@ class P2PServer:
                 ping_timeout=self.ping_interval_s,
                 max_size=8 * 1024 * 1024,
             )
+            self.listening = True
         except OSError as exc:
             log.error("p2p server cannot bind %s:%d (%s)",
                       self.listen_host, self.listen_port, exc)
             return
+        finally:
+            self.bound.set()
         log.info("p2p server listening on %s:%d (mode C, controller=clock)",
                  self.listen_host, self.listen_port)
         try:
             await self._stop.wait()
         finally:
+            self.listening = False
             self._server.close()
             await self._server.wait_closed()
 

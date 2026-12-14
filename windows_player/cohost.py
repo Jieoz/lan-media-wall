@@ -6,16 +6,8 @@ one player; the local player connects to it at 127.0.0.1:8770 like any client
 (topology.decide_topology handles that wiring). We UDP-announce our broker_hint
 (via the existing DiscoveryResponder) so other endpoints discover us (§7).
 
-Contract coordination note (see NOTES_TO_UPSTREAM): the brief specifies a
-`run_broker(config)` entry on the broker package, but the broker currently
-exposes `async def run(cfg: dict)` (plus `load_config`). We resolve **either**
-shape defensively. The broker module also uses bare top-level imports
-(`import clock`, `import envelope`, …) whose names collide with this package's
-modules, so importing it in-process requires its own directory on sys.path
-*first* and is best done in an isolated thread with its own event loop. If the
-import can't be satisfied here (collision / missing dep), we log clearly and
-let the player keep connecting — the broker can also be started as a separate
-process — rather than crashing (§ red line: no crash).
+The broker has its own package namespace. A thread alone cannot isolate
+Python's module cache from similarly named player modules.
 
 `resolve_broker_entry` is **pure** (takes a module-like object, returns a
 zero-arg coroutine factory) and is unit-tested with fakes. The thread spawn is
@@ -29,7 +21,7 @@ import logging
 import os
 import sys
 import threading
-from typing import Any, Awaitable, Callable, Dict, Optional
+from typing import Any, Callable, Coroutine, Dict, Optional
 
 log = logging.getLogger("lmw.cohost")
 
@@ -39,7 +31,7 @@ BROKER_DIRNAME = "broker"
 
 def resolve_broker_entry(
     broker_module: Any, cfg: Dict[str, Any]
-) -> Callable[[], Awaitable[None]]:
+) -> Callable[[], Coroutine[Any, Any, None]]:
     """Return a zero-arg coroutine factory that runs the broker with `cfg`.
 
     Accepts either documented shape, in priority order:
@@ -67,24 +59,32 @@ def resolve_broker_entry(
     return _factory
 
 
-def _broker_dir() -> Optional[str]:
-    """Best-effort absolute path to the sibling broker/ package."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    cand = os.path.normpath(os.path.join(here, os.pardir, BROKER_DIRNAME))
-    return cand if os.path.isdir(cand) else None
-
-
 def _load_broker_module():
-    """Import the broker package, putting its dir on sys.path FIRST so its bare
-    imports resolve to the broker's own modules, not ours. Returns the module
-    or raises."""
-    bdir = _broker_dir()
-    if bdir is None:
-        raise ModuleNotFoundError(f"broker dir not found next to {__file__}")
-    if bdir not in sys.path:
-        sys.path.insert(0, bdir)
-    import importlib
-    return importlib.import_module("broker")
+    """Keep both entry points independent of the current working directory."""
+    if getattr(sys, 'frozen', False):
+        from broker import broker
+        return broker
+
+    # A source launch from windows_player/ doesn't have the project root
+    # on sys.path. Load the sibling entry as a package without changing it.
+    import importlib.util
+    name = '_lmw_embedded_broker'
+    if name in sys.modules:
+        return sys.modules[name]
+    folder = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          BROKER_DIRNAME)
+    spec = importlib.util.spec_from_file_location(
+        name, os.path.join(folder, 'broker.py'), submodule_search_locations=[folder])
+    if spec is None or spec.loader is None:
+        raise ImportError('Cannot locate embedded broker')
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return module
 
 
 def build_broker_config(psk: str, *, auth_mode: str, ws_port: int = 8770,
@@ -119,6 +119,8 @@ class CohostBroker:
         self.cfg = cfg
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._stop = threading.Event()
+        self._task: Optional[asyncio.Task] = None
         self.started = False
         self.error: Optional[str] = None
 
@@ -151,11 +153,21 @@ class CohostBroker:
             self._loop = loop
             asyncio.set_event_loop(loop)
             try:
-                loop.run_until_complete(factory())
+                self._task = loop.create_task(factory())
+                if self._stop.is_set():
+                    self._task.cancel()
+                loop.run_until_complete(self._task)
+            except asyncio.CancelledError:
+                pass
             except Exception as exc:  # pragma: no cover - runtime broker death
                 self.error = f"{type(exc).__name__}: {exc}"
                 log.error("cohost broker stopped: %s", self.error)
             finally:
+                pending = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                loop.run_until_complete(loop.shutdown_asyncgens())
                 loop.close()
 
         self._thread = threading.Thread(target=_run, name="cohost-broker",
@@ -167,8 +179,12 @@ class CohostBroker:
         return True
 
     def stop(self) -> None:
-        if self._loop is not None:
+        self._stop.set()
+        if self._loop is not None and self._task is not None:
             try:
-                self._loop.call_soon_threadsafe(self._loop.stop)
-            except Exception:
+                self._loop.call_soon_threadsafe(self._task.cancel)
+            except RuntimeError:
                 pass
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+        self.started = bool(self._thread and self._thread.is_alive())

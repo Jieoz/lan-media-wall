@@ -93,10 +93,10 @@ def decide_topology(
             auth_mode=auth.normalize_mode(fallback_auth_mode),
             key_mode=auth.normalize_key_mode(fallback_key_mode),
             host=COHOST_BROKER_HOST,
-            port=COHOST_BROKER_PORT,
+            port=p2p_listen_port,
             cohost_broker=True,
         )
-    if broker is not None:
+    if broker is not None and broker.topology != P2P:
         # mode A or B (someone else cohosts) — dial the discovered broker.
         return Decision(
             role=ROLE_CLIENT,

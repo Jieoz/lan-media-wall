@@ -361,6 +361,13 @@ class Player:
             self.cfg.psk, auth_mode=self.auth.mode, key_mode=self.auth.key_mode,
             ws_port=int(self.cfg.get("topology", "p2p_listen_port", default=8770)),
             discovery_port=int(self.cfg.get("discovery", "udp_port", default=8772)))
+        storage = self.cfg.state_dir.resolve()
+        bcfg.update(state_path=str(storage / 'broker.json'), media_dir=str(storage / 'media'))
+        if self.cohost_broker is not None:
+            current = self.cohost_broker
+            if not current.error and all(current.cfg.get(k) == v for k, v in bcfg.items()):
+                return
+            current.stop()
         self.cohost_broker = cohost_mod.CohostBroker(bcfg)
         if not self.cohost_broker.start():
             self._errors.append("cohost-broker-failed")
@@ -404,29 +411,7 @@ class Player:
                 self.mpv, max_width=int(tc.get("max_width", 320)),
                 quality=int(tc.get("jpeg_quality", 70)))
 
-        if DiscoveryResponder is not None and \
-                self.cfg.get("discovery", "enabled", default=True):
-            # §14: advertise the right coordinator. cohosted/p2p → this machine
-            # is the coordinator (announce our own ip:8770); dedicated → point
-            # at the configured/discovered broker.
-            topo = self.decision.topology if self.decision else "dedicated"
-            if topo in (topology_mod.COHOSTED, topology_mod.P2P):
-                port = self.decision.listen_port or self.decision.port or 8770
-                bh = f"{self.ip}:{port}"
-            else:
-                host = self.decision.host if self.decision else \
-                    self.cfg.get("broker", "host")
-                port = self.decision.port if self.decision else \
-                    self.cfg.get("broker", "port")
-                bh = f"{host}:{port}"
-            self.discovery = DiscoveryResponder(
-                psk=self.cfg.psk, device_id=self.device_id,
-                device_name=self.device_name, ip=self.ip, broker_hint=bh,
-                port=int(self.cfg.get("discovery", "udp_port", default=8772)),
-                auth_mode=self.auth.mode, topology=topo,
-                key_mode=self.auth.key_mode, device_key=self.auth.device_key,
-                verify_keys=self.auth.verify_keys)
-            self.discovery.start()
+        self._restart_discovery_only()
 
     def _apply_idle_screen(self) -> None:
         """Show placeholder image or black — never the desktop (§11)."""
@@ -1975,9 +1960,12 @@ class Player:
                     self.cfg.get("thumbnail", "always_collect", default=False))
                 self.decision = await asyncio.to_thread(self._discover_decision)
                 self.ws = self._build_transport(self.decision)
-                # refresh discovery advertisement for the new topology
-                self._restart_discovery_only()
                 self._ws_task = asyncio.create_task(self.ws.run(), name="ws")
+                if P2PServer is not None and isinstance(self.ws, P2PServer):
+                    await asyncio.wait_for(self.ws.bound.wait(), timeout=5)
+                    if not self.ws.listening or self._ws_task.done():
+                        raise ConnectionError('P2P listener did not start')
+                self._restart_discovery_only()
                 return self._active_transport_generation
             except Exception as exc:
                 log.exception("transport rebuild failed: %s", exc)
@@ -1989,13 +1977,15 @@ class Player:
             old_host: str, old_port: int, old_wss: bool,
             rollback_timeout_ms: int) -> None:
         """Rebuild a committed transport and restore the prior route on timeout."""
+        if self.state.config_revision != revision:
+            return
         expected_generation = await self._rebuild_transport()
-        if new_mode != "broker":
+        if new_mode != "broker" and expected_generation is not None:
             return
         deadline = time.monotonic() + rollback_timeout_ms / 1000.0
-        while time.monotonic() < deadline and self.state.config_revision == revision:
-            if (expected_generation is not None and
-                    self._welcomed_transport_generation == expected_generation):
+        while (expected_generation is not None and time.monotonic() < deadline and
+               self.state.config_revision == revision):
+            if self._welcomed_transport_generation == expected_generation:
                 return
             await asyncio.sleep(0.25)
         if (self.state.config_revision != revision or
@@ -2022,7 +2012,7 @@ class Player:
             return
         decision = self.decision
         topo = decision.topology if decision else "dedicated"
-        if decision is not None and topo in (topology_mod.COHOSTED, topology_mod.P2P):
+        if decision is not None and (decision.cohost_broker or topo == topology_mod.P2P):
             port = decision.listen_port or decision.port or 8770
             bh = f"{self.ip}:{port}"
         else:

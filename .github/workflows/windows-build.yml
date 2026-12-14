@@ -198,6 +198,9 @@ jobs:
             --noconsole `
             --name lan-media-wall-player `
             --paths windows_player `
+            --paths . `
+            --hidden-import broker.broker `
+            --collect-submodules websockets `
             --runtime-hook .github/pyinstaller/rthook_mpv.py `
             --add-binary "mpv_runtime/mpv.exe;." `
             --add-binary "mpv_runtime/vulkan-1.dll;." `

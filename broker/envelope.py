@@ -11,9 +11,13 @@ import hmac
 import json
 import time
 import uuid
-import validation
 from collections import OrderedDict
 from typing import Any, Optional
+
+if __package__:
+    from . import validation
+else:
+    import validation
 
 PROTOCOL_VERSION = 1
 # Minor version the broker implements (v1.3 additions; see protocol_spec §13–17).

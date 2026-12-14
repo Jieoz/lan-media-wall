@@ -95,6 +95,27 @@ def test_cohost_port_and_storage_survive_reconnect(installed, monkeypatch):
         p.downloader.stop()
 
 
+def test_p2p_constructor_failure_restores_broker(installed, monkeypatch):
+    async def scenario():
+        cfg = config.load_config()
+        cfg.raw['discovery']['enabled'] = False
+        p = main.Player(cfg)
+        monkeypatch.setattr(main, 'P2PServer', None)
+        async def hold(self):
+            await asyncio.Event().wait()
+        monkeypatch.setattr(main.BrokerClient, 'run', hold)
+        rev = p.state.commit_transport(mode='p2p', host='')
+        p._apply_transport_state()
+        try:
+            await p._rebuild_transport_with_rollback(revision=rev, new_mode='p2p', old_mode='broker',
+                old_host='127.0.0.1', old_port=9888, old_wss=False, rollback_timeout_ms=1500)
+            assert config.PersistentState.load(cfg.state_dir).transport_mode == 'broker'
+            assert p.ws is not None and p.ws.url == 'ws://127.0.0.1:9888'
+        finally:
+            await p.shutdown()
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('occupied', [True, False])
 def test_p2p_migration_checks_listener(installed, monkeypatch, occupied):
     async def scenario():

@@ -32,7 +32,7 @@ def parse_announce(env: Dict[str, Any]) -> Optional[topology.BrokerFound]:
     if not isinstance(env, dict) or env.get("type") != "announce":
         return None
     payload = env.get("payload")
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or payload.get("topology") == topology.P2P:
         return None
     hint = payload.get("broker_hint")
     if not isinstance(hint, str) or not hint:
@@ -66,8 +66,8 @@ def _split_hint(hint: str) -> tuple[Optional[str], int]:
 def pick_broker(announces: List[Dict[str, Any]]) -> Optional[topology.BrokerFound]:
     """From a batch of announce envelopes, pick the first that yields a broker.
 
-    p2p peers also `announce` (they have no broker_hint, so parse_announce
-    returns None for them) — only a real coordinator hint counts."""
+    A P2P peer can include its own listener for controllers. Other players
+    must keep looking for a dedicated or cohosted broker."""
     for env in announces:
         found = parse_announce(env)
         if found is not None:

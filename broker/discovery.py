@@ -16,7 +16,10 @@ import asyncio
 import socket
 from typing import Callable, Optional
 
-import envelope
+if __package__:
+    from . import envelope
+else:
+    import envelope
 
 DISCOVERY_PORT = 8772
 

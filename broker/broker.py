@@ -19,15 +19,20 @@ from typing import Dict, List, Optional, Set
 
 import websockets
 
-import clock
-import discovery as discovery_mod
-import envelope
-import media_server as media_mod
-import pairing
-import registry as registry_mod
-import router
-import sync as sync_mod
-import validation
+if __package__:  # Embedded with a player that has its own clock, envelope, etc.
+    from . import clock, envelope, pairing, router, validation
+    from . import discovery as discovery_mod, media_server as media_mod
+    from . import registry as registry_mod, sync as sync_mod
+else:  # Standalone broker.py and standalone PyInstaller entry point
+    import clock
+    import discovery as discovery_mod
+    import envelope
+    import media_server as media_mod
+    import pairing
+    import registry as registry_mod
+    import router
+    import sync as sync_mod
+    import validation
 
 try:
     import yaml

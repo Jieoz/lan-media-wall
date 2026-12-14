@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import json
 import logging
-import validation
 import os
 import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+
+if __package__:
+    from . import validation
+else:
+    import validation
 
 DEFAULT_GROUP = "default"
 

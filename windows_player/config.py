@@ -14,6 +14,8 @@ import copy
 import json
 import os
 import socket
+import sys
+import tempfile
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -172,11 +174,44 @@ class Config:
         return node
 
 
+def _installed_paths(raw: dict, overrides: dict) -> None:
+    """Keep writable defaults independent of shortcut working directory."""
+    root = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'LAN Media Wall Player'
+    if 'cache_dir' not in overrides:
+        raw['cache_dir'] = str(root / 'cache')
+    if 'state_dir' in overrides:
+        return
+    dest = root / 'state' / 'state.json'
+    raw['state_dir'] = str(dest.parent)
+    # Import the previous install's state once. Never overwrite a current
+    # profile, even when two shortcuts start at the same time.
+    if dest.exists():
+        return
+    legacy = Path(sys.executable).resolve().parent / 'state' / 'state.json'
+    if legacy.is_file():
+        data = legacy.read_bytes()
+        try:
+            previous = json.loads(data)
+        except ValueError:
+            return
+        if not isinstance(previous, dict) or not previous.get('device_id'):
+            return
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dest.parent) as stage:
+            candidate = Path(stage) / dest.name
+            candidate.write_bytes(data)
+            try:
+                os.link(candidate, dest)
+            except FileExistsError:
+                pass
+
+
 def load_config(path: Optional[str] = None) -> Config:
     """Load config.yaml merged over DEFAULTS. Missing file → defaults only
     (with env LMW_PSK still applied via Config.psk)."""
     cfg_path = path or os.environ.get("LMW_CONFIG")
     raw = dict(DEFAULTS)
+    loaded = {}
     resolved: Optional[Path] = None
     if cfg_path:
         p = Path(cfg_path).expanduser()
@@ -187,6 +222,8 @@ def load_config(path: Optional[str] = None) -> Config:
                 loaded = yaml.safe_load(f) or {}
             raw = _deep_merge(DEFAULTS, loaded)
             resolved = p
+    if getattr(sys, 'frozen', False):
+        _installed_paths(raw, loaded)
     return Config(raw=raw, path=resolved)
 
 
