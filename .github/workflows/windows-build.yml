@@ -296,6 +296,8 @@ jobs:
               if ((Get-FileHash (Join-Path $env:LMW_TEST_MPV_DIR $name)).Hash -ne $expected) { throw "Installed $name differs from tested input" }
             }
             Write-Host "Verified installed player runtime $env:PLAYER_VERSION"
+            python .github/pyinstaller/check_installed_player.py (Join-Path $dest 'lan-media-wall-player.exe')
+            if ($LASTEXITCODE -ne 0) { throw 'Installed player startup failed' }
             Set-Location windows_player
             python -m pytest -q tests/test_windows_native_pipe.py::test_bundled_mpv_prime_seek_play_stop
             if ($LASTEXITCODE -ne 0) { throw 'Installed playback failed' }
