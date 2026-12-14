@@ -284,13 +284,14 @@ def test_win08_pipe_timeout_releases_command_and_close(tmp_path, monkeypatch):
     monkeypatch.setattr('builtins.open',lambda *a,**kw: pipe)
     # OS seam marks the synchronous file handle PIPE_NOWAIT; no native claim.
     monkeypatch.setattr(IPC,'_set_pipe_nonblocking',lambda p: setattr(p,'nonblocking',True),raising=False)
+    monkeypatch.setattr(IPC,'_read_pipe',lambda p: p.read(65536))
     c=IPC.MpvController('unused'); c._connect_pipe()
     def command():
         try: c._command('get_property','idle-active',timeout=.02)
-        except IPC.MpvIPCError: outcomes.append('timeout')
+        except IPC.MpvIPCError as exc: outcomes.append(str(exc))
     t=threading.Thread(target=command); t.start(); t.join(.1)
     try:
-        assert not t.is_alive() and outcomes==['timeout']
+        assert not t.is_alive() and outcomes==['ipc read timeout']
         started=time.monotonic(); c.close(); assert time.monotonic()-started < .05
     finally: release.set(); t.join(1)
 

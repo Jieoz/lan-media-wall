@@ -43,6 +43,18 @@ def _set_pipe_nonblocking(pipe) -> None:
         raise ctypes.WinError(ctypes.get_last_error())
 
 
+def _read_pipe(pipe) -> bytes:
+    """Preserve Win32 ERROR_NO_DATA on a nonblocking named pipe.
+
+    FileIO.read goes through the C runtime, which can turn an empty pipe
+    into EINVAL with no winerror. ReadFile retains the native error code.
+    """
+    import _winapi
+    import msvcrt
+    data, _ = _winapi.ReadFile(msvcrt.get_osfhandle(pipe.fileno()), 65536)
+    return data
+
+
 def mpv_launch_args(ipc_path: str, *, idle_image: Optional[str] = None,
                     hwdec: Optional[str] = "auto-safe",
                     extra: Optional[List[str]] = None) -> List[str]:
@@ -68,7 +80,8 @@ def mpv_launch_args(ipc_path: str, *, idle_image: Optional[str] = None,
         "--osd-level=0",
         "--cursor-autohide=always",
         "--keep-open=yes",         # don't close window at end of file
-        "--background=#000000",    # pure black behind/instead of video (§11)
+        "--background=color",
+        "--background-color=#000000",  # pure black behind/instead of video (§11)
         "--image-display-duration=inf",  # images held until we advance
         "--no-input-default-bindings",
         "--input-vo-keyboard=no",
@@ -187,12 +200,16 @@ class MpvController:
                     chunk = self._sock.recv(65536)
                 except socket.timeout:
                     continue
-            elif self._pipe:  # pragma: no cover - Windows only
+            elif (pipe := self._pipe) is not None:  # pragma: no cover - Windows only
                 try:
-                    chunk = self._pipe.read(65536) or b""
+                    chunk = _read_pipe(pipe)
                 except OSError as exc:
-                    if getattr(exc, 'winerror', None) != 232:
+                    if getattr(exc, 'winerror', None) != 232:  # ERROR_NO_DATA
                         raise MpvIPCError('ipc pipe read failed') from exc
+                except ValueError as exc:  # closed during recovery
+                    raise MpvIPCError('ipc pipe closed') from exc
+            else:
+                raise MpvIPCError('not connected')
             if not chunk:
                 time.sleep(0.01)
                 continue

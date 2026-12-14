@@ -256,8 +256,12 @@ jobs:
           $out = (Resolve-Path "installer_out").Path
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc" }
-          & $iscc "/DMySourceDir=$src" "/DMyOutputDir=$out" ".github/pyinstaller/installer.iss"
+          $version = python -c "from windows_player.versioning import APP_VERSION, APP_VERSION_CODE; print(f'{APP_VERSION}+{APP_VERSION_CODE}')"
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+\+\d+$') { throw 'Invalid player version' }
+          $fileVersion = $version.Replace('+', '.')
+          & $iscc "/DMySourceDir=$src" "/DMyOutputDir=$out" "/DPlayerVersion=$version" "/DPlayerFileVersion=$fileVersion" ".github/pyinstaller/installer.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          "PLAYER_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Measure + verify installer
         shell: pwsh
@@ -268,6 +272,38 @@ jobs:
           $mb = (Get-Item $setup).Length / 1MB
           Write-Host ("installer size: {0:N1} MB (was 60.6 MB onefile)" -f $mb)
           Get-Item $setup | Format-List Name,Length
+
+      - name: Verify installed playback
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = (Resolve-Path 'installer_out/lan-media-wall-player-setup.exe').Path
+          $info = (Get-Item $setup).VersionInfo
+          $numeric = @($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart) -join '.'
+          if ($numeric -ne $env:PLAYER_VERSION.Replace('+','.') -or $info.ProductVersion -ne $env:PLAYER_VERSION) { throw "Incorrect installer version $numeric $($info.ProductVersion)" }
+          $dest = Join-Path $env:RUNNER_TEMP ('Player smoke ' + [guid]::NewGuid().ToString())
+          $silent = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART')
+          try {
+            $proc = Start-Process -FilePath $setup -ArgumentList ($silent + @('/SP-', "/DIR=`"$dest`"")) -PassThru -Wait
+            if ($proc.ExitCode -ne 0) { throw "Install failed $($proc.ExitCode)" }
+            $env:LMW_TEST_MPV_DIR = Join-Path $dest '_internal'
+            foreach ($name in @('mpv.exe','vulkan-1.dll','Vulkan-Loader-LICENSE.txt','pubspec.yaml')) {
+              $src = if ($name -eq 'pubspec.yaml') { 'remote_flutter' } else { 'mpv_runtime' }
+              $expected = (Get-FileHash (Join-Path $src $name)).Hash
+              if ((Get-FileHash (Join-Path $env:LMW_TEST_MPV_DIR $name)).Hash -ne $expected) { throw "Installed $name differs from tested input" }
+            }
+            Write-Host "Verified installed player runtime $env:PLAYER_VERSION"
+            Set-Location windows_player
+            python -m pytest -q tests/test_windows_native_pipe.py::test_bundled_mpv_prime_seek_play_stop
+            if ($LASTEXITCODE -ne 0) { throw 'Installed playback failed' }
+          } finally {
+            $uninstall = Join-Path $dest 'unins000.exe'
+            if (Test-Path $uninstall) {
+              $removed = Start-Process -FilePath $uninstall -ArgumentList $silent -Wait -PassThru
+              if ($removed.ExitCode -ne 0) { throw "Uninstall failed $($removed.ExitCode)" }
+            }
+          }
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4

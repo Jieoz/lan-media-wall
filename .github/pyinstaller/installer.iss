@@ -19,7 +19,9 @@
 
 [Setup]
 AppName=LAN Media Wall Player
-AppVersion=1.0.1
+AppVersion={#PlayerVersion}
+VersionInfoVersion={#PlayerFileVersion}
+VersionInfoProductTextVersion={#PlayerVersion}
 DefaultDirName={autopf}\LAN Media Wall Player
 DefaultGroupName=LAN Media Wall Player
 UninstallDisplayIcon={app}\lan-media-wall-player.exe

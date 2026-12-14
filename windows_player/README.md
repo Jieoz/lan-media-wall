@@ -81,7 +81,12 @@ the player side of [`../protocol_spec.md`](../protocol_spec.md) v1.
 The Windows player reads its app version from the same
 `remote_flutter/pubspec.yaml` source as Android and Flutter. The Windows cloud
 bundle includes that file, so `hello` and diagnostic replies report the release
-version instead of a stale hard-coded value.
+version instead of a stale hard-coded value. Inno Setup reads that version through
+`versioning.py`. The installer includes the MSYS2 UCRT64 build of Khronos
+Vulkan-Loader and its license next to mpv. This supplies the loader that mpv
+imports at startup, even on systems without a Vulkan driver. It does not install
+drivers or change the system Vulkan runtime. CI repeats the headless playback
+test using the installed files and then uninstalls the test copy.
 
 ## Architecture
 
