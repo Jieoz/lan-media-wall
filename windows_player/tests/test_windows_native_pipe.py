@@ -37,8 +37,29 @@ def test_native_pipe_stall_deadline_close_and_watchdog_recovery():
     try:
         ctl.connect(); assert connected.wait(2)
         start=time.monotonic()
-        with pytest.raises(MpvIPCError): ctl._command('get_property','idle-active',timeout=.05)
-        assert time.monotonic()-start < .5
+        with pytest.raises(MpvIPCError, match='ipc read timeout'):
+            ctl._command('get_property','idle-active',timeout=.05)
+        assert .04 <= time.monotonic()-start < .5
+        # The first reply is late. The next command has to wait for its own reply.
+        import _winapi
+        import concurrent.futures
+        def reply_after_second_request():
+            data = b''
+            while data.count(b'\n') < 2:
+                chunk, _ = _winapi.ReadFile(handle, 4096)
+                data += chunk
+            ids = [json.loads(line)['request_id'] for line in data.splitlines()]
+            for rid, value in zip(ids, ('late', 'current')):
+                reply = json.dumps({'request_id': rid, 'data': value}) + '\n'
+                _winapi.WriteFile(handle, reply.encode())
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            response = pool.submit(reply_after_second_request)
+            try:
+                assert ctl.get_property('idle-active') == 'current'
+                response.result(timeout=2)
+            finally:
+                if not response.done():
+                    ctl.close()
         # Native stalled pipe must not monopolize the IPC lock for the watchdog.
         wd=MpvWatchdog('unused-mpv',path)
         class Process:
@@ -64,19 +85,24 @@ def test_bundled_mpv_prime_seek_play_stop(tmp_path):
     import subprocess
     import wave
 
-    exe = Path(__file__).resolve().parents[2] / 'mpv_runtime' / 'mpv.exe'
-    if not exe.is_file() and not os.getenv('GITHUB_ACTIONS'):
+    from mpv_controller import mpv_launch_args
+    installed = os.getenv('LMW_TEST_MPV_DIR')
+    runtime = Path(installed) if installed else Path(__file__).resolve().parents[2] / 'mpv_runtime'
+    exe = runtime / 'mpv.exe'
+    if not exe.is_file() and not installed and not os.getenv('GITHUB_ACTIONS'):
         pytest.skip('needs the Windows build runtime')
     assert exe.is_file()
+    assert (runtime / 'vulkan-1.dll').is_file()
     clip = tmp_path / 'sample.wav'
     with wave.open(str(clip), 'wb') as wav:
         wav.setparams((1, 2, 44100, 0, 'NONE', ''))
         wav.writeframes(b'\x00\x00' * (44100 * 8))
     pipe = r'\\.\pipe\lmw-mpv-test-' + uuid.uuid4().hex
     ctl = MpvController(pipe)
-    proc = subprocess.Popen([str(exe), '--no-config', '--idle=yes', '--no-terminal',
-                             '--ao=null', '--vo=null', '--input-ipc-server=' + pipe],
-                            cwd=tmp_path, stdin=subprocess.DEVNULL)
+    # Exercise the same argument builder as the watchdog, with headless outputs.
+    args = mpv_launch_args(pipe, extra=['--no-config', '--no-terminal', '--ao=null',
+                                        '--vo=null', '--force-window=no'])
+    proc = subprocess.Popen([str(exe), *args], cwd=tmp_path, stdin=subprocess.DEVNULL)
     try:
         ctl.connect()
         ctl.play_paused(str(clip), seek_ms=1000)

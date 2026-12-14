@@ -30,6 +30,30 @@ def test_build_workflows_run_on_every_main_sha_but_never_tags() -> None:
         assert data.get("permissions", {}).get("contents", "read") == "read", name
 
 
+def test_windows_setup_embeds_player_version() -> None:
+    workflow, _ = _load('windows-build.yml')
+    installer = (ROOT / '.github/pyinstaller/installer.iss').read_text(encoding='utf-8')
+    assert 'AppVersion={#PlayerVersion}' in installer
+    assert 'VersionInfoVersion={#PlayerFileVersion}' in installer
+    assert 'from windows_player.versioning import APP_VERSION, APP_VERSION_CODE' in workflow
+    assert '/DPlayerVersion=' in workflow and '/DPlayerFileVersion=' in workflow
+
+
+def test_windows_installs_the_tested_mpv_runtime() -> None:
+    text, data = _load('windows-build.yml')
+    steps = data['jobs']['build']['steps']
+    names = [s['name'] for s in steps]
+    assert names.index('Stage verified Vulkan loader') < names.index('Run native Windows player tests')
+    assert '--add-binary "mpv_runtime/vulkan-1.dll;."' in text
+    assert '--upx-exclude "vulkan-1.dll"' in text
+    assert '--add-data "mpv_runtime/Vulkan-Loader-LICENSE.txt;."' in text
+    assert names.index('Build installer with Inno Setup') < names.index('Verify installed playback') < names.index('Upload installer artifact')
+    verify = steps[names.index('Verify installed playback')]
+    assert not verify.get('continue-on-error')
+    assert 'test_bundled_mpv_prime_seek_play_stop' in verify['run']
+    assert 'LMW_TEST_MPV_DIR' in verify['run']
+
+
 def test_release_workflow_is_tag_only_and_contains_no_build_commands() -> None:
     text, data = _load("release-promote.yml")
     trigger = data[True]

@@ -11,8 +11,9 @@ def test_kiosk_flags_present():
     args = mpv_launch_args("/tmp/x.sock")
     # black-screen-proof kiosk invariants (§11) must always be present
     for flag in ("--idle=yes", "--force-window=yes", "--fullscreen=yes",
-                 "--ontop=yes", "--border=no", "--background=#000000"):
+                 "--ontop=yes", "--border=no", "--background=color", "--background-color=#000000"):
         assert flag in args
+    assert "--background=#000000" not in args
 
 
 def test_hwdec_default_auto_safe():
