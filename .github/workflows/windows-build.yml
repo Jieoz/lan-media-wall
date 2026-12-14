@@ -141,6 +141,7 @@ jobs:
           pip install pyinstaller
 
       - name: Identify missing runtime DLLs on the Windows build image
+        timeout-minutes: 1
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -161,16 +162,18 @@ jobs:
           '@
           python -c $inspect $exe
           if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
-          $before = Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru
-          Write-Host "Before feature mpv exit $($before.ExitCode)"
-          $feature = Get-WindowsFeature Server-Media-Foundation
-          Write-Host "Media Foundation installed: $($feature.Installed)"
-          if (-not $feature.Installed) {
-            Install-WindowsFeature -Name Server-Media-Foundation
-            python -c $inspect $exe
-          }
-          $after = Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru
-          Write-Host "After feature mpv exit $($after.ExitCode)"
+          python -c "import sys,subprocess; print('before loader', subprocess.run([sys.argv[1], '--version'],stdin=subprocess.DEVNULL,timeout=12).returncode)" $exe
+
+      - name: Stage verified Vulkan loader
+        shell: pwsh
+        timeout-minutes: 4
+        run: ./.github/pyinstaller/stage-vulkan.ps1
+
+      - name: Check runtime with app-local loader
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          python -c "import subprocess; print('after loader', subprocess.run(['mpv_runtime/mpv.exe', '--version'],stdin=subprocess.DEVNULL,timeout=12).returncode)"
 
       - name: Run native Windows player tests
         working-directory: windows_player
@@ -226,10 +229,13 @@ jobs:
             --paths windows_player `
             --runtime-hook .github/pyinstaller/rthook_mpv.py `
             --add-binary "mpv_runtime/mpv.exe;." `
+            --add-binary "mpv_runtime/vulkan-1.dll;." `
+            --add-data "mpv_runtime/Vulkan-Loader-LICENSE.txt;." `
             --add-data "windows_player/config.example.yaml;." `
             --add-data "remote_flutter/pubspec.yaml;." `
             --upx-dir "$upxDir" `
             --upx-exclude "mpv.exe" `
+            --upx-exclude "vulkan-1.dll" `
             --exclude-module tkinter `
             --exclude-module unittest `
             --exclude-module test `
