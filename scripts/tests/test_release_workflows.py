@@ -37,6 +37,9 @@ def test_windows_setup_embeds_player_version() -> None:
     assert 'VersionInfoVersion={#PlayerFileVersion}' in installer
     assert 'from windows_player.versioning import APP_VERSION, APP_VERSION_CODE' in workflow
     assert '/DPlayerVersion=' in workflow and '/DPlayerFileVersion=' in workflow
+    assert "$info.ProductVersion.TrimEnd([char]' ')" in workflow
+    assert "$numeric -ne $env:PLAYER_VERSION.Replace('+','.')" in workflow
+    assert '$product -ne $env:PLAYER_VERSION' in workflow
 
 
 def test_windows_installs_the_tested_mpv_runtime() -> None:

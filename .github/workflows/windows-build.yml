@@ -281,7 +281,9 @@ jobs:
           $setup = (Resolve-Path 'installer_out/lan-media-wall-player-setup.exe').Path
           $info = (Get-Item $setup).VersionInfo
           $numeric = @($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart) -join '.'
-          if ($numeric -ne $env:PLAYER_VERSION.Replace('+','.') -or $info.ProductVersion -ne $env:PLAYER_VERSION) { throw "Incorrect installer version $numeric $($info.ProductVersion)" }
+          # Inno Setup overwrites the beginning of a space-filled version resource.
+          $product = $info.ProductVersion.TrimEnd([char]' ')
+          if ($numeric -ne $env:PLAYER_VERSION.Replace('+','.') -or $product -ne $env:PLAYER_VERSION) { throw "Incorrect installer version '$numeric' '$product', expected '$env:PLAYER_VERSION'" }
           $dest = Join-Path $env:RUNNER_TEMP ('Player smoke ' + [guid]::NewGuid().ToString())
           $silent = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART')
           try {
