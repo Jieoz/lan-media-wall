@@ -1,13 +1,12 @@
 # LAN Media Wall · 局域网多设备群控播放系统
 
-> **源码版本 v1.19.16+1206**，由 `remote_flutter/pubspec.yaml` 统一定义。
+> **源码版本 v1.19.17+1207**，由 `remote_flutter/pubspec.yaml` 统一定义。
 > 安装包与校验清单见 [GitHub Releases](https://github.com/Jieoz/lan-media-wall/releases)。
 > 使用 Broker 模式时先更新 Broker，再更新播放端和控制端。
 
-> **v1.19.16 — 同步会话与发布门禁修复：** 本版覆盖 Broker、控制端、Android/Windows
-> Player 和 OTA 工具链。修复重点为目标投递范围、媒体缓存完整性、连接迁移、
-> 身份验证与升级失败恢复。各端使用同一版本源；正式附件由同一提交的云端门禁
-> 验证后推广，具体变更见 CHANGELOG。发布附件不代表现场设备已经安装或验证。
+> **v1.19.17 — 设备选择与播放恢复。** 设置页列出设备墙上的全部播放端，标明哪些可还原到 P2P，
+> 也会解释不能选择的原因。还原仍逐台确认。单台离线不会把追加操作转发给同组其他设备。
+> 多端播放、缓存和升级诊断修复见 [更新记录](CHANGELOG.md)。
 
 > **v1.19.11 — 修 OTA 升级报 `daemon:unreachable`（Player 侧）：**
 > 现场：推送升级后日志写 `daemon_probe=ready daemon_euid=0`，**4 秒后**却说
@@ -459,7 +458,7 @@ Android 被控端锁定 minSdk 19(Android 4.4.2),纯内网 kiosk。装机与自�
 
 ### 发版清单(release checklist)
 
-**本版 `v1.19.16+1206`** 的正式发布以同一 Git SHA 的 Android、Flutter、Broker、Windows 和总 CI 门禁、签名与摘要核验为准。
+**本版 `v1.19.17+1207`** 的正式发布以同一 Git SHA 的 Android、Flutter、Broker、Windows 和总 CI 门禁、签名与摘要核验为准。
 
 > **`1.18.2+1182` 发布安全远程配置合同。**普通 `configure_device` 只允许低风险字段并采用 revision/逐字段回执；连接与密钥分别走独立命令，所有状态快照和回执均脱敏。
 

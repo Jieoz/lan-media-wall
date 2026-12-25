@@ -62,6 +62,44 @@ def player(tmp_path, items=("a", "b", "c"), shuffle=True):
     return p
 
 
+def test_music_eof_from_previous_track_cannot_skip_manual_next(tmp_path, monkeypatch):
+    p = player(tmp_path, shuffle=False)
+    p.mpv = object()
+    monkeypatch.setattr(M, 'MUSIC_EOF_POLL_S', 0)
+
+    async def scenario():
+        started, release, sampled_again = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        original = p._mpv
+
+        async def mpv(fn, *args, **kwargs):
+            if fn != 'snapshot':
+                return await original(fn, *args, **kwargs)
+            if started.is_set():
+                sampled_again.set()
+                return {'eof': False}
+            started.set()
+            await release.wait()
+            return {'eof': True, 'duration_ms': 5000, 'position_ms': 5000}
+
+        p._mpv = mpv
+        await p._on_message('next', {}, {})
+        assert p.music_queue.current == 'a'
+        watcher = asyncio.create_task(p.eof_watch_loop())
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            await p._on_message('next', {}, {})
+            assert p.music_queue.current == 'b'
+            release.set()
+            await asyncio.wait_for(sampled_again.wait(), 1)
+            assert p.music_queue.current == 'b'
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+            p.downloader.stop()
+
+    run(scenario())
+
+
 # --- pure queue contract (mirrored by Kotlin MusicQueue) -----------------
 
 def test_sequential_mode_follows_controller_list_order_and_wraps():

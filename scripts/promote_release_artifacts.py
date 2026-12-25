@@ -33,7 +33,7 @@ ARTIFACTS = (
     ("lmw-broker.exe", "lmw-broker.exe", "Broker-Windows", ".exe"),
     (
         "lan-media-wall-player-android-release",
-        "*.apk",
+        "app-release.apk",
         "Player-Android",
         ".apk",
     ),
@@ -45,19 +45,19 @@ ARTIFACTS = (
     ),
     (
         "lan-media-wall-controller-android-release",
-        "*arm64-v8a*-release.apk",
+        "app-arm64-v8a-release.apk",
         "Controller-ARM64-v8a",
         ".apk",
     ),
     (
         "lan-media-wall-controller-android-release",
-        "*armeabi-v7a*-release.apk",
+        "app-armeabi-v7a-release.apk",
         "Controller-ARMv7",
         ".apk",
     ),
     (
         "lan-media-wall-controller-android-release",
-        "*x86_64*-release.apk",
+        "app-x86_64-release.apk",
         "Controller-x86_64",
         ".apk",
     ),
@@ -144,8 +144,8 @@ _ABI_VERSION_CODE_OFFSET = {
 }
 
 
-def _expected_version_code(apk_name: str, build: int) -> int:
-    """Expected versionCode for one APK, from its ABI marker in the filename.
+def _split_abi(apk_name: str) -> str | None:
+    """Find the split ABI used for both versionCode and application ID checks.
 
     Split controller APKs are named e.g. ``app-arm64-v8a-release.apk`` and get
     the Flutter ABI offset; the non-split player APK (``app-release.apk``) has
@@ -154,8 +154,7 @@ def _expected_version_code(apk_name: str, build: int) -> int:
     matched = [abi for abi in _ABI_VERSION_CODE_OFFSET if abi in apk_name]
     if len(matched) > 1:
         raise ValueError(f"{apk_name}: ambiguous ABI markers {sorted(matched)}")
-    offset = _ABI_VERSION_CODE_OFFSET[matched[0]] if matched else 0
-    return offset + build
+    return matched[0] if matched else None
 
 
 def verify_android_apks(
@@ -179,10 +178,28 @@ def verify_android_apks(
     apks = sorted(source.rglob("*.apk"))
     if not apks:
         raise ValueError("no Android APKs found for internal verification")
+    # Bind the published role to the artifact directory, not just the APK name.
+    # Continuity probes also verify a flat directory with no artifact slots.
+    slots = {(group, filename) for group, filename, _, ext in ARTIFACTS if ext == '.apk'}
+    groups = {group for group, _ in slots}
     for apk in apks:
-        expected_code = _expected_version_code(apk.name, build)
+        group = source.name if source.name in groups else apk.relative_to(source).parts[0]
+        if group in groups and (group, apk.name) not in slots:
+            raise ValueError(f"{apk}: APK does not match artifact role {group}")
+    for apk in apks:
+        abi = _split_abi(apk.name)
+        expected_code = build + (_ABI_VERSION_CODE_OFFSET[abi] if abi else 0)
+        # Both apps share a signer. Keep the published IDs, including the
+        # historical Flutter ID, or Android will install a different app.
+        expected_id = 'com.example.remote_flutter' if abi else 'com.jieoz.lanmediawall.player'
         badging = runner([aapt2, "dump", "badging", str(apk)], check=True,
                          text=True, capture_output=True).stdout
+        if re.findall(r"^package: name='([^']+)'", badging, re.MULTILINE) != [expected_id]:
+            raise ValueError(f"{apk}: application ID mismatch; expected {expected_id}")
+        if abi:
+            native = re.findall(r"^native-code:[ \t]*(.*)$", badging, re.MULTILINE)
+            if len(native) != 1 or native[0].strip() != f"'{abi}'":
+                raise ValueError(f"{apk}: split ABI mismatch; expected {abi}")
         metadata = re.search(
             r"^package:.*versionCode='(\d+)'.*versionName='([^']+)'", badging,
             re.MULTILINE,
@@ -201,17 +218,17 @@ def verify_android_apks(
 
 # Immutable previous release, independent of a mutable repository cert override.
 # SHA-256 values are the public GitHub release asset digests for the pinned tag.
-PREVIOUS_VERSION = '1.19.15'
-PREVIOUS_BUILD = 1205
+PREVIOUS_VERSION = '1.19.16'
+PREVIOUS_BUILD = 1206
 _PREVIOUS_URL = f'https://github.com/Jieoz/lan-media-wall/releases/download/v{PREVIOUS_VERSION}/LANMediaWall-v{PREVIOUS_VERSION}'
 PREVIOUS_RELEASE_APKS = {
     "app-release.apk": (
         f"{_PREVIOUS_URL}-Player-Android.apk",
-        "ec522b1abcb4f9211b7c181865e47bd8a641413e700de911c31b49590a86eef8",
+        "f862d92669438c44292b3c438875c591adcf3d6659de67d137372ed7c0da6969",
     ),
     "app-arm64-v8a-release.apk": (
         f"{_PREVIOUS_URL}-Controller-ARM64-v8a.apk",
-        "5c73dc9f8df30de4833b283af694c92b0f13d3be6a416664838ea833318d9302",
+        "c6b0b000928e02fcde78f8907aa74f209497ffae902e3f7997b0721c929b5f16",
     ),
 }
 
@@ -335,7 +352,7 @@ def write_provenance(
         "commit_sha": commit_sha,
         "version": version,
         "build": build,
-        "workflow_runs": runs,
+        "workflow_runs": dict(sorted(runs.items())),
     }
     path.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
     return path

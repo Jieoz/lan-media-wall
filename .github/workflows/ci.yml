@@ -44,12 +44,22 @@ jobs:
       - name: Run pytest
         working-directory: ${{ matrix.component }}
         shell: bash
-        run: |
-          if [ -d tests ]; then
-            python -m pytest -q
-          else
-            echo "no tests/ in ${{ matrix.component }} — skipping"
-          fi
+        run: python -m pytest -q tests --junitxml=../test-receipts/${{ matrix.component }}.xml
+
+      # The native Windows job owns the full Windows ID set, including
+      # Win32-only cases. Broker has no platform-specific skips.
+      - name: Validate Broker test identities and counts
+        if: matrix.component == 'broker'
+        run: python scripts/check_test_report.py junit test-receipts/broker.xml --expected-ids scripts/tests/expected-ids/broker.ids --output test-receipts/broker-summary.json
+
+      - name: Upload Broker test receipts
+        if: always() && matrix.component == 'broker'
+        uses: actions/upload-artifact@v4
+        with:
+          name: broker-test-receipts
+          path: test-receipts/
+          if-no-files-found: error
+          retention-days: 7
 
   release-contract:
     runs-on: ubuntu-latest
@@ -67,6 +77,9 @@ jobs:
 
       - name: Test artifact promotion and workflow contracts
         run: python -m pytest -q scripts/tests --junitxml=test-receipts/scripts.xml
+
+      - name: Validate scripts test identities and counts
+        run: python scripts/check_test_report.py junit test-receipts/scripts.xml --expected-ids scripts/tests/expected-ids/scripts.ids --output test-receipts/scripts-summary.json
 
       - name: Upload scripts test receipts
         if: always()

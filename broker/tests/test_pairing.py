@@ -89,6 +89,17 @@ def test_from_config_required_has_psk():
     assert f"psk={PSK}" in uri
 
 
+def test_r5_pairing_uses_selected_listener_port():
+    cfg = dict(advertise_host='127.0.0.1', ws_port=19000, wss_port=19001)
+    for secure in (False, True):
+        parsed = [pairing.parse_pairing_uri(uri) for uri in (
+            pairing.pairing_uri_from_config(cfg, wss=secure),
+            pairing.device_pairing_uri(cfg, 'player:a', wss=secure),
+        )]
+        expected = (secure, 19001 if secure else 19000)
+        assert [(p['wss'], p['port']) for p in parsed] == [expected, expected]
+
+
 def test_render_qr_falls_back_to_uri_text():
     # qrcode may not be installed; render must still surface the URI + note.
     uri = "lmw://pair?host=h&port=8770"

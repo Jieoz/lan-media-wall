@@ -84,16 +84,27 @@ def write_receipt(lane, directory, ids):
             ET.ElementTree(root).write(directory / f'TEST-{suite}.xml')
     if lane == 'windows':
         ET.ElementTree(root).write(directory / 'windows-player.xml')
+    elif lane in ('broker', 'scripts'):
+        ET.ElementTree(root).write(directory / f'{lane}.xml')
 
 
-@pytest.mark.parametrize('lane,job', [('android', 'build'), ('windows', 'build'), ('flutter', 'analyze-test')])
+@pytest.mark.parametrize('lane,job', [('android', 'build'), ('windows', 'build'), ('flutter', 'analyze-test'),
+                                      ('broker', 'test'), ('scripts', 'release-contract')])
 @pytest.mark.parametrize('fault', ['case', 'suite', 'replacement', 'all'])
 def test_native_workflow_rejects_incomplete_receipt(tmp_path, lane, job, fault):
-    steps = workflows(lane + '-build.yml')['jobs'][job]['steps']
+    file = 'ci.yml' if lane in ('broker', 'scripts') else lane + '-build.yml'
+    steps = workflows(file)['jobs'][job]['steps']
+    if lane in ('broker', 'scripts'):
+        upload, = [s for s in steps if s.get('with', {}).get('name') == f'{lane}-test-receipts']
+        assert upload['uses'] == 'actions/upload-artifact@v4'
+        assert upload['with']['path'] == 'test-receipts/'
+        assert upload['with']['if-no-files-found'] == 'error'
+        assert upload['if'] == ("always() && matrix.component == 'broker'" if lane == 'broker' else 'always()')
     (step, command), = [(s, shlex.split(line)) for s in steps for line in s.get('run', '').splitlines()
                         if line.startswith(('python ', 'python3 ')) and 'check_test_report.py' in line]
     assert not step.get('continue-on-error')
-    assert step.get('if') == ("steps.detect.outputs.present == 'true'" if lane == 'android' else None)
+    assert step.get('if') == {'android': "steps.detect.outputs.present == 'true'",
+                              'broker': "matrix.component == 'broker'"}.get(lane)
     cwd = step.get('working-directory', '.')
     assert cwd == ('windows_player' if lane == 'windows' else '.')
     assert (ROOT / cwd / command[1]).resolve() == ROOT / 'scripts/check_test_report.py'
@@ -101,6 +112,8 @@ def test_native_workflow_rejects_incomplete_receipt(tmp_path, lane, job, fault):
         'android': 'android_apps/player/app/build/test-results/testDebugUnitTest/TEST-*.xml',
         'windows': '../test-receipts/windows-player.xml',
         'flutter': 'test-receipts/flutter.jsonl',
+        'broker': 'test-receipts/broker.xml',
+        'scripts': 'test-receipts/scripts.xml',
     }[lane]
     assert command[3] == report_path
     if lane == 'windows':

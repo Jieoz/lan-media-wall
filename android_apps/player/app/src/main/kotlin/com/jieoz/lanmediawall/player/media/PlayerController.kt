@@ -68,21 +68,31 @@ class PlayerController(
      *  MediaPlayer never exposes it). */
     val lastVideoDecoderName: String? get() = videoBackend.lastVideoDecoderName
 
-    /** Called when the kernel reports an unrecoverable error (watchdog hook). */
-    var onPlayerError: ((String) -> Unit)?
-        get() = videoBackend.onError
+    /** Publish callbacks on the same queue as decoder loads. A retired error
+     * must not invalidate a newer load token or clear its transition overlay. */
+    @Volatile private var errorBinding: Any? = null
+    @Volatile var onPlayerError: ((String) -> Unit)? = null
         set(value) {
-            videoBackend.onError = { error ->
-                loadGeneration.incrementAndGet()
-                finishTransition(failed = true)
-                value?.invoke(error)
+            val binding = Any() // even two consecutive paused primes are distinct
+            errorBinding = binding
+            field = value
+            runOnMain {
+                if (errorBinding !== binding) return@runOnMain
+                videoBackend.onError = callback@{ error ->
+                    if (errorBinding !== binding) return@callback
+                    loadGeneration.incrementAndGet()
+                    finishTransition(failed = true)
+                    value?.invoke(error)
+                }
             }
         }
 
     /** Called once when a non-looping video reaches its end (§6.3 carousel). */
-    var onVideoEnded: (() -> Unit)?
-        get() = videoBackend.onEnded
-        set(value) { videoBackend.onEnded = value }
+    @Volatile var onVideoEnded: (() -> Unit)? = null
+        set(value) {
+            field = value
+            runOnMain { if (onVideoEnded === value) videoBackend.onEnded = value }
+        }
 
     /**
      * Diagnostic sink → PlayerService.logEvent, so decode-path events land in the
@@ -185,10 +195,19 @@ class PlayerController(
      * When [itemId] is set, also stash a freeze JPEG so a later video advance can
      * cover the surface without first dropping to black.
      */
-    fun showImage(path: String, itemId: String? = null) = runOnMain {
-        loadGeneration.incrementAndGet()
+    fun showImage(path: String, itemId: String? = null) {
+        val token = loadGeneration.incrementAndGet()
+        val reportError = onPlayerError
+        runOnMain {
+            if (ownsLoad(token)) displayImage(path, itemId, reportError)
+        }
+    }
+
+    private fun displayImage(path: String, itemId: String?, reportError: ((String) -> Unit)?) {
+        // The video underneath a still is no longer the output owner.
+        videoBackend.onError = null
         disarmLoopOverlay()
-        val iv = imageView ?: return@runOnMain
+        val iv = imageView ?: return
         val file = File(path.removePrefix("file://"))
         val bmp = try {
             BitmapFactory.decodeFile(file.absolutePath)
@@ -197,8 +216,8 @@ class PlayerController(
             null
         }
         if (bmp == null) {
-            onPlayerError?.invoke("image-decode-failed")
-            return@runOnMain
+            reportError?.invoke("image-decode-failed")
+            return
         }
         // A backend left in ERROR must be torn down, not paused: pause() is a
         // no-op unless STARTED, so the dead instance would keep its surface on
@@ -244,14 +263,19 @@ class PlayerController(
         videoBackend.seekTo(ms)
     }
 
-    /** ExoPlayer/MediaPlayer volume is 0.0–1.0; protocol volume is 0–100. */
-    fun setVolume(volume0to100: Int) =
-        videoBackend.setVolume(volume0to100.coerceIn(0, 100) / 100f)
-
-    fun setMuted(muted: Boolean) =
-        videoBackend.setVolume(if (muted) 0f else currentVolumePercent / 100f)
-
+    /** Remember the requested level even while muted. A combined update never
+     * sends a transient nonzero gain when restoring a muted output. */
     @Volatile var currentVolumePercent: Int = 80
+    @Volatile private var gainMuted = false
+
+    fun setAudio(volume: Int, muted: Boolean) {
+        currentVolumePercent = volume.coerceIn(0, 100)
+        gainMuted = muted
+        videoBackend.setVolume(if (muted) 0f else currentVolumePercent / 100f)
+    }
+
+    fun setVolume(volume0to100: Int) = setAudio(volume0to100, gainMuted)
+    fun setMuted(muted: Boolean) = setAudio(currentVolumePercent, muted)
 
     /** Snapshot of position/duration/paused/volume — for §5 status. Kept the same
      *  shape the service already reads (positionMs/durationMs/error). */

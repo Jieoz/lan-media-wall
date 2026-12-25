@@ -128,7 +128,7 @@ def pairing_uri_from_config(cfg: dict, *, host: Optional[str] = None,
     key_mode = envelope.normalize_key_mode(cfg.get("key_mode"))
     return build_pairing_uri(
         host=host or cfg.get("advertise_host") or local_ip(),
-        port=int(cfg.get("ws_port", 8770)),
+        port=int(cfg.get("wss_port", 8771) if wss else cfg.get("ws_port", 8770)),
         group=cfg.get("pair_group", "default"),
         mode=mode,
         psk=cfg.get("psk"),
@@ -154,7 +154,7 @@ def device_pairing_uri(cfg: dict, identity: str, *,
     key_mode = envelope.normalize_key_mode(cfg.get("key_mode"))
     return build_pairing_uri(
         host=host or cfg.get("advertise_host") or local_ip(),
-        port=int(cfg.get("ws_port", 8770)),
+        port=int(cfg.get("wss_port", 8771) if wss else cfg.get("ws_port", 8770)),
         group=cfg.get("pair_group", "default"),
         mode=mode,
         psk=cfg.get("psk"),

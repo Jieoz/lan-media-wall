@@ -36,11 +36,17 @@ class MediaStore(context: Context) {
         order.remove(playlist.playlistId)
         order.add(0, playlist.playlistId)
         prefs.edit()
+            .putString(KEY_ADOPTED_PLAYLIST, playlist.playlistId)
             .putString(playlistKey(playlist.playlistId),
                 CanonicalJson.encode(playlist.raw))
             .putString(KEY_RECENT_PLAYLISTS, order.joinToString(SEP))
             .apply()
     }
+
+    // At cold start a prepare may beat resumeLast. Only the last adoption
+    // (or the restore task on older stores) is authoritative, never history.
+    fun adoptedPlaylistId(): String? =
+        prefs.getString(KEY_ADOPTED_PLAYLIST, null) ?: getLastTask()?.playlistId
 
     fun loadPlaylist(playlistId: String): Playlist? {
         val raw = prefs.getString(playlistKey(playlistId), null) ?: return null
@@ -54,8 +60,9 @@ class MediaStore(context: Context) {
     /** Empty REPLACE invalidates this playlist identity as well as active state. */
     fun deletePlaylist(playlistId: String) {
         val order = recentIds().filterNot { it == playlistId }
-        prefs.edit()
-            .remove(playlistKey(playlistId))
+        val editor = prefs.edit()
+        if (playlistId == adoptedPlaylistId()) editor.remove(KEY_ADOPTED_PLAYLIST)
+        editor.remove(playlistKey(playlistId))
             .putString(KEY_RECENT_PLAYLISTS, order.joinToString(SEP))
             .apply()
     }
@@ -132,6 +139,7 @@ class MediaStore(context: Context) {
     }
 
     companion object {
+        private const val KEY_ADOPTED_PLAYLIST = "adopted_playlist"
         private const val KEY_LAST_TASK = "last_task"
         private const val KEY_RECENT_PLAYLISTS = "recent_playlists"
         private const val KEY_MUSIC_PLAYLIST = "music_playlist"

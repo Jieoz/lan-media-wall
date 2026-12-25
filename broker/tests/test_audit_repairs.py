@@ -104,6 +104,70 @@ async def test_B07_repeat_hello_is_noop_and_cleanup_leaves_no_ghosts(hub):
     await hub._cleanup(ctl)
     assert not hub.controllers
 
+@pytest.mark.asyncio
+async def test_r5_replaced_player_cannot_revive_offline_wall(hub):
+    old = await peer(hub, 'player', 'a')
+    current = await peer(hub, 'player', 'a')
+    await frame(hub, current, 'update_status', {'state': 'installed'})
+    await hub._cleanup(current)
+    await frame(hub, old, 'update_status', {'state': 'downloading'})
+    wall = hub.build_wall_payload()['devices'][0]
+    assert (wall['online'], wall['update_state']) == (False, 'installed')
+
+
+@pytest.mark.asyncio
+async def test_r5_replaced_controller_cannot_stop_new_session(hub):
+    player = await peer(hub, 'player', 'a')
+    old = await peer(hub, 'controller', 'c')
+    current = await peer(hub, 'controller', 'c')
+    await frame(hub, old, 'stop', {}, 'all')
+    assert not messages(player, 'stop')
+    await frame(hub, current, 'stop', {}, 'all')
+    assert len(messages(player, 'stop')) == 1
+
+
+@pytest.mark.asyncio
+async def test_r5_replace_between_thumb_meta_and_binary(hub):
+    old = await peer(hub, 'player', 'a')
+    ctl = await peer(hub, 'controller', 'c')
+    await frame(hub, old, 'thumb_meta', {'bytes': 3})
+    await peer(hub, 'player', 'a')
+    await hub._handle_binary(old, b'jpg')
+    assert not messages(ctl, 'thumb_meta')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('command', ['next', 'prev'])
+async def test_r5_skip_retires_only_target_at_prefetch_barrier(hub, command):
+    a = await peer(hub, 'player', 'a')
+    b = await peer(hub, 'player', 'b')
+    ctl = await peer(hub, 'controller', 'c')
+    sid = await frame(hub, ctl, 'prepare', dict(group_id='g', playlist_id='pl',
+                      push_id='job', prefetch=True), 'group:g')
+    ready = dict(ready=True, playlist_id='pl', prepare_id=sid, push_id='job')
+    await frame(hub, a, 'ready', ready)
+    await frame(hub, ctl, command, {'device_id': 'a'}, 'player:a')
+    assert messages(a, command) and not messages(b, command)
+    await frame(hub, b, 'ready', ready)
+    assert len(messages(b, 'play_at')) == 1
+    assert not messages(a, 'play_at')
+
+
+@pytest.mark.asyncio
+async def test_r5_cancel_inflight_upload_releases_partial_file(tmp_path):
+    server = media_server.MediaServer(str(tmp_path))
+    reader = GatedReader(b'body')
+    sha = hashlib.sha256(b'body').hexdigest()
+    task = asyncio.create_task(server._handle_put(
+        reader, Writer(), {'content-length': '4'}, str(tmp_path / sha), sha, ''))
+    await asyncio.wait_for(reader.entered.wait(), timeout=2)
+    assert list(tmp_path.glob('*.part'))
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not list(tmp_path.iterdir())
+
+
 class Writer:
     def __init__(self):
         self.data = bytearray()

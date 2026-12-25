@@ -167,10 +167,12 @@ class BrokerMigrationRunner {
     final deadline = DateTime.now().add(reconnectTimeout);
     while (DateTime.now().isBefore(deadline)) {
       for (final id in batch.devices.keys) {
-        if (isConnected(id, batch.target)) {
-          batch.devices[id] = batch.devices[id]!
-              .withPhase(BrokerMigrationPhase.connected, '已通过目标 Broker 上线');
-        }
+        // Persistence survives a dropped connection; reachability does not.
+        // Never combine successes from different polls into a green batch.
+        final device = batch.devices[id]!;
+        batch.devices[id] = isConnected(id, batch.target)
+            ? device.withPhase(BrokerMigrationPhase.connected, '已通过目标 Broker 上线')
+            : device.withPhase(BrokerMigrationPhase.applied, '已写入，等待转接 Broker');
       }
       onChanged?.call(batch);
       if (batch.allConnected) return batch;

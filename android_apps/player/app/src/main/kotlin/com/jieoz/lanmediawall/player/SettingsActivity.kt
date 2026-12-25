@@ -720,7 +720,9 @@ class SettingsActivity : AppCompatActivity() {
             port = port,
             wss = binding.inputUseWss.isChecked,
         )
-        settings.groupId = if (groupId.isEmpty()) "default" else groupId
+        val nextGroup = groupId.ifEmpty { "default" }
+        val service = PlayerService.instance
+        if (service != null) service.updateGroup(nextGroup) else settings.groupId = nextGroup
         settings.psk = psk
         settings.alwaysCollectThumbnails = binding.inputAlwaysThumbs.isChecked
         // §backend-ab: persist the selected video kernel. Takes effect when the

@@ -63,6 +63,29 @@ def test_update_app_routes_from_controller_to_target_player():
         os.path.exists(path) and os.unlink(path)
 
 
+def test_update_receipt_survives_heartbeat_but_not_a_new_player_version(tmp_path):
+    hub = broker_mod.Hub(dict(broker_mod.DEFAULTS, state_path=str(tmp_path / 'wall.json')))
+    player = FakeConn('player', 'dev-1')
+    hub.players[player.ident] = player
+    dev = hub.reg.register(player.ident, app_version='1.0')
+
+    def dispatch(kind, **body):
+        _run(hub._dispatch(player, hub.make_env(kind, body, 'broker'), 0))
+
+    dispatch('status', current={'item_id': 'old'})
+    dispatch('update_status', state='installing', detail='handoff', version_code=26)
+    dispatch('status', online=True, volume=33)
+    assert dev.last_status.get('update_state') == 'installing'
+    assert dev.last_status['update_detail'] == 'handoff'
+    assert dev.last_status['update_version_code'] == 26
+    assert 'current' not in dev.last_status and dev.last_status['volume'] == 33
+    dispatch('update_status', state='failed', detail='retry', version_code=26)
+    dispatch('status', online=True)
+    assert dev.last_status['update_state'] == 'failed'
+    hub.reg.register(player.ident, app_version='1.1')
+    assert not any(k.startswith('update_') for k in dev.last_status)
+
+
 def test_update_status_updates_registry_and_wall_dirty():
     hub, path = _hub()
     try:

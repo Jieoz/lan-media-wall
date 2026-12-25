@@ -115,6 +115,10 @@ class PlayerService : Service() {
     @Volatile private var musicFailures = emptySet<String>()
     private val musicQueue = MusicQueue()
     private val modeGeneration = AtomicLong(0L)
+    // Identity, not value equality: replaying even the same item is a new load.
+    private class PlaybackOwner(val controller: PlayerController, val generation: Long,
+                                val mode: PlaybackMode, val itemId: String?)
+    @Volatile private var playbackOwner: PlaybackOwner? = null
     @Volatile private var musicStopped = false
     @Volatile private var audioMaster = true
     @Volatile private var controllerPresent = false
@@ -148,6 +152,7 @@ class PlayerService : Service() {
     @Volatile private var pendingPrepare: PendingPreparePolicy.Parked? = null
     private data class PrepareCommand(
         val payload: Json.Obj, val ackOf: String, val reply: (String, Json) -> String?,
+        val localGroup: String,
     )
     private val pendingPreparePayload = AtomicReference<PrepareCommand?>(null)
     private data class PrimedVideo(
@@ -157,7 +162,7 @@ class PlayerService : Service() {
     /** Issued once by a successful prepare. A null video is a ready still image. */
     private data class ReadyStart(
         val playlist: Playlist, val index: Int, val seekMs: Long, val group: String?,
-        val session: String?, val prepareId: String?, val video: PrimedVideo?,
+        val session: String?, val prepareId: String?, val video: PrimedVideo?, val localGroup: String,
     ) {
         fun matches(frame: Json.Obj, start: Int, seek: Long): Boolean {
             if (index != start || seekMs != seek) return false
@@ -175,6 +180,7 @@ class PlayerService : Service() {
     // Only an adopted independent push permits handshake-free starts.
     private var directPush: String? = null
     private val directSessions = ReplayCache()
+    private var directRequiresMarker = false
     private val pendingPrepareToken = AtomicLong(0L)
     /** Multi-item ALL carousel epoch on the master clock (not local EOF). */
     @Volatile private var activeCarousel: ActiveCarouselSync? = null
@@ -289,6 +295,7 @@ class PlayerService : Service() {
     private fun startSubsystems() {
         if (!started) {
             started = true
+            wireController() // Activity may already have installed the controller.
             scope.launch { watchdogLoop() }
             launchRestore()
             // Reconcile the embedded daemon only once per service lifetime.
@@ -818,8 +825,7 @@ class PlayerService : Service() {
             val musicItems = musicPlaylist?.items ?: emptyList()
             if (musicItems.isEmpty()) return visual
             if (visual != null) {
-                val union = (visual.items + musicItems).distinctBy { it.itemId }
-                return visual.withItems(union)
+                return visual.copy(items = visual.items + musicItems)
             }
             return musicPlaylist?.let { Playlist.fromJson(it.raw) }
         }
@@ -852,12 +858,15 @@ class PlayerService : Service() {
         var protectedItems = 0
         var reclaimableItems = 0
         var reclaimableBytes = 0L
-        for (it in backend.inventory()) {
-            val key = backend.contentKeyOf(it)
-            val size = if (key != null) backend.sizeOf(key) else null
+        val counted = HashSet<String>()
+        for (id in backend.readyItemIds) {
+            val key = snapshot.contentKeyFor(id) ?: continue
+            // Protection is transitive per physical key. Count aliases as items
+            // but charge their common bytes only once in both byte counters.
+            val size = if (counted.add(key)) backend.sizeOf(key) else null
             readyItems++
             if (size != null) totalBytes += size
-            val c = snapshot.classifyItem(it.itemId)
+            val c = snapshot.classifyItem(id)
             if (c.reason != null && c.reason != CacheReferenceSnapshot.NOT_FOUND) {
                 protectedItems++
             } else {
@@ -896,15 +905,15 @@ class PlayerService : Service() {
         val backend = LiveCacheBackend(playerCacheView, downloader)
         val snapshot = backend.buildSnapshot()
         val out = ArrayList<Json>()
-        for (it in backend.inventory()) {
-            val key = backend.contentKeyOf(it)
-            val c = snapshot.classifyItem(it.itemId)
+        for (id in backend.readyItemIds) {
+            val key = snapshot.contentKeyFor(id)
+            val c = snapshot.classifyItem(id)
             val reasons = ArrayList<String>()
             if (c.reason != null && c.reason != CacheReferenceSnapshot.NOT_FOUND) {
                 reasons.add(c.reason)
             }
             out.add(jsonObj {
-                put("item_id", it.itemId)
+                put("item_id", id)
                 put("content_key", key)
                 (if (key != null) backend.sizeOf(key) else null)
                     ?.let { b -> put("bytes", b) } ?: putNull("bytes")
@@ -976,7 +985,8 @@ class PlayerService : Service() {
                 if (serviceDestroyed || !ownsTransportGeneration(transportGeneration, generation)) return
                 when (type) {
                     "playlist" -> hPlaylist(payload)
-                    "prepare" -> hPrepare(PrepareCommand(payload, env.msgId, link?.replySender() ?: return))
+                    "prepare" -> hPrepare(PrepareCommand(payload, env.msgId,
+                        link?.replySender() ?: return, settings.groupId))
                     "play_at" -> hPlayAt(payload)
                     "welcome" -> hWelcome(payload, generation)
                     else -> Unit
@@ -1017,9 +1027,7 @@ class PlayerService : Service() {
         if (lastBrokerWelcomeGeneration == generation) retirePendingStart()
         lastBrokerWelcomeGeneration = generation
         // §4.2: broker's group_id is authoritative for players.
-        payload["group_id"].asString()?.let { gid ->
-            if (gid != settings.groupId) settings.groupId = gid
-        }
+        payload["group_id"].asString()?.let { updateGroup(it) }
         // §13/§17.3: the coordinator is authoritative for auth_mode + key_mode.
         // Adopt both so subsequent frames sign/verify under the declared regime.
         // Only meaningful in client mode (we *receive* welcome from a broker); in
@@ -1173,15 +1181,22 @@ class PlayerService : Service() {
             )
             pl = incoming.withItems(merged.items)
             newIndex = merged.index
-            scheduledStart.getAndSet(null)?.cancel()
-            restoreTask.getAndSet(null)?.cancel()
+            if (runtimeModeState.current == PlaybackMode.VISUAL) {
+                playbackOwner = null
+                scheduledStart.getAndSet(null)?.cancel()
+                restoreTask.getAndSet(null)?.cancel()
+            }
             // Cancel the active waiter but retain a matching parked command until adoption.
             cancelPrepare()
-            if (!pl.sync) directPush = pl.pushId
+            if (!pl.sync) {
+                directPush = pl.pushId
+                directRequiresMarker = false // legacy direct frames on a fresh push
+            }
             cancelDwell()
             cancelLoopBoundarySync("playlist_replace")
             activeCarousel = null
         }
+        configureCacheQuota(pl, musicPlaylist)
         playlist = pl
         index = newIndex
         logEvent("playlist mode=${mode.wire} id=${pl.playlistId} items=${pl.items.size} " +
@@ -1191,7 +1206,7 @@ class PlayerService : Service() {
         // restores the SAME item within the merged sequence (§6.3/§11). Without
         // this an append would round-trip the order but resume at a stale index.
         persistLastTask(pl.playlistId, newIndex, 0)
-        updateCacheProtection(pl)
+        restoreCachedItems(pl, musicPlaylist)
         // §9.1 race: prepare often arrives in the same tick as playlist. If we
         // parked it, adopt now that push_id matches. Otherwise drop stale park.
         val parked = pendingPrepare
@@ -1220,7 +1235,7 @@ class PlayerService : Service() {
     }
 
 
-    private fun hMusicPlaylist(payload: Json.Obj) {
+    @Synchronized private fun hMusicPlaylist(payload: Json.Obj) {
         if (!targetsMe(payload)) return
         val requestId = payload["request_id"].asString() ?: ""
         val incoming = MusicPlaylist.fromJson(payload)
@@ -1233,15 +1248,23 @@ class PlayerService : Service() {
             sendMusicPlaylistResult(requestId, false, "stale_revision", current.revision)
             return
         }
-        if (current != null && incoming.revision == current.revision && current != incoming) {
-            sendMusicPlaylistResult(requestId, false, "revision_conflict", current.revision)
+        // Raw JSON also contains request/target metadata. Compare the ordered,
+        // parsed tracks, not the envelope saved for verbatim retransmission.
+        val contentChanged = current == null || current.items.size != incoming.items.size ||
+            current.items.indices.any { i ->
+                val track = incoming.items[i]
+                current.items[i].copy(raw = track.raw) != track
+            }
+        if (current != null && incoming.revision == current.revision) {
+            val same = !contentChanged && current.playlistId == incoming.playlistId &&
+                current.shuffle == incoming.shuffle
+            sendMusicPlaylistResult(requestId, same, if (same) "" else "revision_conflict", current.revision)
             return
         }
         // §6.3c: the ordering flag rides along with the list, but a shuffle-only
         // change must NOT interrupt the track that is playing — re-ordering what
         // comes next is not a reason to restart what you are hearing now. Only a
         // real content change replaces the queue and restarts.
-        val contentChanged = current?.items != incoming.items
         // Accepted identity/revision is durable even when the queue need not change.
         // Persist before publishing memory or acknowledging; storage failure is not success.
         try {
@@ -1250,29 +1273,29 @@ class PlayerService : Service() {
             sendMusicPlaylistResult(requestId, false, "persist_failed", current?.revision)
             return
         }
-        musicPlaylist = incoming
-        if (contentChanged || current?.shuffle != incoming.shuffle) {
+        val restart = synchronized(cacheGenerationLock) {
+            // Publish both queues' references under the cleanup commit monitor.
+            if (contentChanged) configureCacheQuota(playlist, incoming)
+            musicPlaylist = incoming
             if (musicQueue.setShuffle(incoming.shuffle)) {
                 logEvent("music_shuffle set=${incoming.shuffle} revision=${incoming.revision}")
             }
-            updateCacheProtection(playlist)
             if (contentChanged) {
                 musicQueue.reset()  // keeps the shuffle setting, drops position/history
                 musicFailures = emptySet()
-                // §6.5 不要在接收线程上跑 prefetch。它会做配额 LRU 扫描、写前探针,以及对
-                // 已在磁盘上的每一项做校验 —— 96 首的列表足以把接收循环堵住十几秒,控制端
-                // 表现为"删歌后保存卡很久"。这些工作与回 result 无因果关系,挪到后台。
-                if (incoming.items.isNotEmpty()) {
-                    val batch = incoming.items
-                    scope.launch { runCatching { downloader.prefetch(batch) } }
-                }
-                if (runtimeModeState.current == PlaybackMode.MUSIC) {
-                    val generation = cancelMediaOwners("music_playlist_replace")
-                    MainActivity.instance?.showIdle()
-                    scope.launch { playNextMusic(generation) }
-                }
             }
+            if (contentChanged && runtimeModeState.current == PlaybackMode.MUSIC) {
+                MainActivity.instance?.showIdle()
+                cancelMediaOwners("music_playlist_replace")
+            } else null
         }
+        if (contentChanged && incoming.items.isNotEmpty()) {
+            // Preserve local-first playback even when prefetch is contending for
+            // a blob lock. Do not hold the generation monitor during verification.
+            downloader.restoreReadyFromDisk(incoming.items)
+            scope.launch { runCatching { downloader.prefetch(incoming.items) } }
+        }
+        restart?.let { generation -> scope.launch { playNextMusic(generation) } }
         sendMusicPlaylistResult(requestId, true, "", incoming.revision)
     }
 
@@ -1352,6 +1375,7 @@ class PlayerService : Service() {
         cancelDwell()
         activeCarousel = null
         cancelLoopBoundarySync(reason)
+        playbackOwner = null
         controllerRef?.onVideoEnded = null
         controllerRef?.stop()
         // The queue keeps its history/lap state across a mode bounce; only the
@@ -1369,16 +1393,20 @@ class PlayerService : Service() {
      * laps vs the controller's list order — belongs to [MusicQueue] alone, so
      * there is exactly one code path here regardless of the shuffle setting.
      */
-    private suspend fun playNextMusic(generation: Long, delta: Int = +1) {
-        if (generation != modeGeneration.get() || runtimeModeState.current != PlaybackMode.MUSIC) return
+    private suspend fun playNextMusic(generation: Long, delta: Int = +1,
+                                      expected: PlaybackOwner? = null) {
+        if (generation != modeGeneration.get() || runtimeModeState.current != PlaybackMode.MUSIC ||
+            (expected != null && !ownsPlayback(expected))) return
         // Rebuild the union before the very first source choice (also on mode switch).
         withContext(Dispatchers.IO) { updateCacheProtection(playlist) }
-        commitMusicLoad(generation, delta)
+        commitMusicLoad(generation, delta, expected)
     }
 
     // Stop and the final owner check + decoder dispatch must be ordered together.
     // Do not hold this monitor while the IO dispatcher verifies cached files.
-    private fun commitMusicLoad(generation: Long, delta: Int): Unit = synchronized(cacheGenerationLock) {
+    private fun commitMusicLoad(generation: Long, delta: Int,
+                                expected: PlaybackOwner?): Unit = synchronized(cacheGenerationLock) {
+        if (expected != null && (!ownsPlayback(expected) || playState !in setOf("playing", "error"))) return
         if (serviceDestroyed || musicStopped || generation != modeGeneration.get() ||
             runtimeModeState.current != PlaybackMode.MUSIC) return
         val pl = musicPlaylist
@@ -1389,6 +1417,7 @@ class PlayerService : Service() {
         val item = candidates.firstOrNull { it.itemId == itemId }
         val ctl = controllerRef
         if (item == null || ctl == null) {
+            playbackOwner = null
             musicQueue.adopt(null)
             playState = if (pl != null && pl.items.isNotEmpty() && candidates.isEmpty()) "error" else "idle"
             MainActivity.instance?.showIdle()
@@ -1403,16 +1432,10 @@ class PlayerService : Service() {
         // (see RemoteLoadPolicy), so a dead host degrades to "skip this item".
         val source = readyFile?.absolutePath ?: item.url
         if (readyFile == null) logEvent("music_remote_fallback item=${item.itemId} url=${item.url}")
-        ctl.onVideoEnded = {
-            if (generation == modeGeneration.get() && runtimeModeState.current == PlaybackMode.MUSIC) {
-                scope.launch { playNextMusic(generation) }
-            }
-        }
-        ctl.loadAndPlay(source, 0L, false)
-        ctl.setVolume(settings.volume)
-        ctl.setMuted(settings.muted)
-        musicPlayCount += 1L
+        bindPlayback(ctl, item)
         playState = "playing"
+        ctl.loadAndPlay(source, 0L, false)
+        musicPlayCount += 1L
         MainActivity.instance?.showIdle()
         // §6.3c warm the NEXT track's bytes while this one plays. The track change
         // itself tears down and rebuilds the player (one decoder on these boxes),
@@ -1432,24 +1455,29 @@ class PlayerService : Service() {
     }
 
     private fun clearActivePlaylist(playlistId: String) {
-        val activePlaylistId = playlist?.playlistId
-        retirePendingStart()
-        restoreTask.getAndSet(null)?.cancel()
-        cancelDwell()
-        activeCarousel = null
-        cancelLoopBoundarySync("playlist_clear")
-        if (runtimeModeState.current == PlaybackMode.VISUAL) controllerRef?.stop()
+        val activePlaylistId = playlist?.playlistId ?: mediaStore.adoptedPlaylistId()
+        if (runtimeModeState.current == PlaybackMode.VISUAL) {
+            playbackOwner = null
+            retirePendingStart()
+            restoreTask.getAndSet(null)?.cancel()
+            cancelDwell()
+            activeCarousel = null
+            cancelLoopBoundarySync("playlist_clear")
+            controllerRef?.stop()
+            playState = "idle"
+            MainActivity.instance?.showIdle()
+        } else {
+            cancelPrepare()
+        }
         // Invalidate the definition too: a delayed prepare/play_at for the same
         // id must not resurrect content after CLEAR.
         activePlaylistId?.let { mediaStore.deletePlaylist(it) }
         if (playlistId != activePlaylistId) mediaStore.deletePlaylist(playlistId)
         playlist = null
         index = 0
-        playState = "idle"
         persistLastTaskNull()
         updateCacheProtection(null)
         logEvent("playlist mode=replace id=$playlistId items=0 cleared=true")
-        MainActivity.instance?.showIdle()
     }
 
     /**
@@ -1476,17 +1504,30 @@ class PlayerService : Service() {
      * the operator cap from Settings. Called whenever the active playlist
      * changes (playlist / prepare / resume_last).
      */
-    private fun updateCacheProtection(pl: Playlist?) {
+    private fun configureCacheQuota(pl: Playlist?, music: MusicPlaylist?) {
         val protectedFiles = buildSet {
             pl?.items?.forEach { add(downloader.localPath(it).absolutePath) }
-            musicPlaylist?.items?.forEach { add(downloader.localPath(it).absolutePath) }
+            music?.items?.forEach { add(downloader.localPath(it).absolutePath) }
         }
         downloader.configureQuota(settings.cacheMaxBytes, protectedFiles)
+    }
+
+    private fun updateCacheProtection(pl: Playlist?) {
+        val music = synchronized(cacheGenerationLock) {
+            // A music warm-up may have been dispatched before a visual append.
+            val currentMusic = musicPlaylist
+            configureCacheQuota(playlist, currentMusic)
+            currentMusic
+        }
+        restoreCachedItems(pl, music)
+    }
+
+    private fun restoreCachedItems(pl: Playlist?, music: MusicPlaylist?) {
         // §10/§11 重启恢复:进程重来后 downloader 的 ready 索引是空的,但媒体文件仍在
         // 磁盘。这里(resumeLast/prepare/play_at 都会经过的收口)按当前 playlist 的 items
         // 从磁盘重建 ready 索引,使随后的 readyPath 命中本地文件而非回退到失效的 item.url
         // (黑屏根因)。纯读操作,幂等,已 ready 的不重复登记。
-        val recover = (pl?.items.orEmpty() + musicPlaylist?.items.orEmpty()).distinctBy { it.itemId }
+        val recover = (pl?.items.orEmpty() + music?.items.orEmpty()).distinctBy { it.itemId }
         if (recover.isNotEmpty()) downloader.restoreReadyFromDisk(recover)
         // §6.4: drop cached thumbnails for items the active playlist no longer
         // references, so the per-item thumbnail cache can't grow unbounded. Prune
@@ -1500,6 +1541,9 @@ class PlayerService : Service() {
     // --- §9.1 prepare -------------------------------------------------
     private fun hPrepare(command: PrepareCommand): Unit = synchronized(cacheGenerationLock) {
         if (runtimeModeState.current != PlaybackMode.VISUAL) return
+        // Compare local membership across the operation, not against the wire
+        // group: an explicitly routed prepare may precede local group sync.
+        if (command.localGroup != settings.groupId) return
         val payload = command.payload
         val pid = payload["playlist_id"].asString()
         val groupId = payload["group_id"].asString()
@@ -1511,7 +1555,12 @@ class PlayerService : Service() {
         // ready:false,而是后台等下载+校验完成再回 ready:true,让全员统一从头起播。
         val prefetchBarrier = payload["prefetch"].asBoolOrNull() ?: false
         val barrierTimeoutMs = payload["barrier_timeout_ms"].asLongOrNull() ?: 120000L
-        val pl = resolvePlaylist(pid)
+        val active = playlist
+        val pl = when {
+            active != null -> active.takeIf { it.playlistId == pid }
+            pid != null && pid == mediaStore.adoptedPlaylistId() -> mediaStore.loadPlaylist(pid)
+            else -> null
+        }
         when (PendingPreparePolicy.decide(
             playlistId = pid,
             pushId = pushId,
@@ -1559,6 +1608,7 @@ class PlayerService : Service() {
             sendReady(command, false)
             return
         }
+        playbackOwner = null
         playlist = pl
         index = startIndex
         updateCacheProtection(pl)
@@ -1596,14 +1646,16 @@ class PlayerService : Service() {
                 false
             }
             synchronized(cacheGenerationLock) {
-                if (!isActive || serviceDestroyed || !prepareGeneration.isCurrent(generation)) return@launch
+                if (!isActive || serviceDestroyed || command.localGroup != settings.groupId ||
+                    !prepareGeneration.isCurrent(generation)) return@launch
                 val video = prime
                 val ok = ready && playlist === pl && required.all { downloader.isReady(it.itemId) } &&
                     (item.type == "image" || (video != null && video.owner === controllerRef &&
                         video.owner.ownsLoad(video.load)))
                 if (sendReady(command, ok) && ok && prepareGeneration.isCurrent(generation)) {
                     readyStart = ReadyStart(pl, startIndex, seekMs, groupId,
-                        payload["sync_session_id"].asString()?.takeIf { it.isNotBlank() }, prepareId, video)
+                        payload["sync_session_id"].asString()?.takeIf { it.isNotBlank() }, prepareId, video,
+                        command.localGroup)
                     playState = "buffering"
                 }
             }
@@ -1617,9 +1669,17 @@ class PlayerService : Service() {
         withContext(Dispatchers.Main.immediate) {
             val loop = singleLoop(pl)
             var token = -1L
-            if (!prepareGeneration.runIfCurrent(generation) {
-                    if (ctl === controllerRef) token = ctl.loadPaused(path, seekMs, loop)
-                }) return@withContext null
+            synchronized(cacheGenerationLock) {
+                if (!prepareGeneration.runIfCurrent(generation) {
+                        // A prime is not playback. Its errors are observed by the
+                        // prepare waiter, not by the previous playback's watchdog.
+                        if (ctl === controllerRef) {
+                            ctl.onVideoEnded = null
+                            ctl.onPlayerError = null
+                            token = ctl.loadPaused(path, seekMs, loop)
+                        }
+                    }) return@withContext null
+            }
             while (ctl === controllerRef && ctl.ownsLoad(token) && prepareGeneration.isCurrent(generation)) {
                 val snapshot = ctl.snapshot()
                 if (snapshot.error != null || snapshot.isPlaying) return@withContext null
@@ -1637,12 +1697,17 @@ class PlayerService : Service() {
         prepareWaiter.getAndSet(null)?.cancel()
         readyStart = null
         directPush = null
-        directSessions.clear()
+        // Keep consumed IDs across a new barrier on the same independent push.
+        // ReplayCache is bounded and expires old sessions.
     }
 
     /** Caller holds cacheGenerationLock. Never stop an already playing decoder on reconnect. */
     private fun retirePendingStart() {
         scheduledStart.getAndSet(null)?.cancel()
+        if (playState == "buffering") {
+            playbackOwner = null
+            playState = "idle"
+        }
         pendingPrepare = null
         pendingPreparePayload.set(null)
         cancelPrepare()
@@ -1675,24 +1740,34 @@ class PlayerService : Service() {
         val startIndex = payload["start_index"].asIntOrNull() ?: index
         val seekMs = payload["seek_ms"].asLongOrNull() ?: 0L
         val playAt = payload["play_at"].asLongOrNull() ?: 0L
-        // History is available to prepare/resume_last only. A delayed play_at
+        // History is available to resume_last only. A delayed play_at
         // must never switch the active playlist or consume a different prime.
         val pl = playlist ?: return
         if (pid != pl.playlistId || pushId.isNullOrBlank() || pl.pushId != pushId ||
             startIndex !in pl.items.indices) return
         val accepted = readyStart
-        val syncSessionId = payload["sync_session_id"].asString()?.takeIf { it.isNotBlank() }
-            ?: payload["prepare_id"].asString()?.takeIf { it.isNotBlank() }
+        val session = payload["sync_session_id"].asString()?.takeIf { it.isNotBlank() }
+        val direct = payload["direct"].asBoolOrNull() == true
+        val syncSessionId = session ?: payload["prepare_id"].asString()?.takeIf { it.isNotBlank() }
             ?: "$pushId:$playAt:$startIndex"
         if (accepted != null) {
-            if (accepted.playlist !== pl || !accepted.matches(payload, startIndex, seekMs)) return
+            if (direct || accepted.localGroup != settings.groupId || accepted.playlist !== pl ||
+                !accepted.matches(payload, startIndex, seekMs)) return
         } else {
             if (pl.sync || directPush != pushId || !targetsMe(payload) ||
+                (directRequiresMarker && (!direct || session == null)) ||
                 directSessions.seen(syncSessionId)) return
         }
         val item = pl.items[startIndex]
         val readyFile = downloader.verifiedPath(item)
         if (accepted != null && readyFile == null) return
+        if (accepted != null && !pl.sync) {
+            // A legacy unlabelled start is single-use via readyStart itself.
+            // Retain real session identities, not a synthetic clock/index tuple
+            // that could also describe a later, freshly prepared legacy start.
+            val consumed = session ?: accepted.prepareId
+            if (!consumed.isNullOrBlank() && directSessions.seen(consumed)) return
+        }
         readyStart = null
         restoreTask.getAndSet(null)?.cancel()
         index = startIndex
@@ -1701,14 +1776,17 @@ class PlayerService : Service() {
         cancelLoopBoundarySync("new_play_at")
         activeCarousel = null
         cancelDwell() // §6.3: new session voids any dwell
-        scheduleStart(source, seekMs, playAt, pl, item, syncSessionId, accepted?.video)
+        scheduleStart(source, seekMs, playAt, pl, item, syncSessionId, accepted)
     }
 
     /** Publish the owner before dispatch, even if the dispatcher runs inline. */
     private fun scheduleStart(uri: String, seekMs: Long, playAt: Long, pl: Playlist,
-                              item: MediaItem, session: String, prime: PrimedVideo? = null) {
+                              item: MediaItem, session: String, accepted: ReadyStart? = null) {
+        val localGroup = settings.groupId
+        playbackOwner = null
+        playState = "buffering"
         val job = scope.launch(start = CoroutineStart.LAZY) {
-            scheduledStart(uri, seekMs, playAt, pl, item, session, prime)
+            scheduledStart(uri, seekMs, playAt, pl, item, session, accepted, localGroup)
         }
         scheduledStart.getAndSet(job)?.cancel()
         job.start()
@@ -1716,17 +1794,19 @@ class PlayerService : Service() {
 
     private suspend fun scheduledStart(uri: String, seekMs: Long, playAt: Long,
                                        pl: Playlist, item: MediaItem,
-                                       syncSessionId: String, prime: PrimedVideo?) {
+                                       syncSessionId: String, accepted: ReadyStart?, localGroup: String) {
         val ctl = controllerRef ?: return
+        val prime = accepted?.video
         val owner = currentCoroutineContext()[Job] ?: return
         fun current() = owner.isActive && scheduledStart.get() === owner && !serviceDestroyed &&
             runtimeModeState.current == PlaybackMode.VISUAL && controllerRef === ctl &&
-            playlist?.playlistId == pl.playlistId && playlist?.pushId == pl.pushId && currentItem() == item
+            settings.groupId == localGroup && playlist?.playlistId == pl.playlistId &&
+            playlist?.pushId == pl.pushId && currentItem() == item
         val localTarget = clock.toLocal(playAt)
         val loop = singleLoop(pl)
         if (item.type != "image") synchronized(cacheGenerationLock) {
             if (!current()) return
-            ctl.onVideoEnded = { onCurrentEnded() }
+            bindPlayback(ctl, item)
             ctl.armLoopOverlay(if (loop) item.itemId else null)
             // Reopening a primed source tears down the single OEM decoder.
             if (prime == null || prime.owner !== ctl || !ctl.ownsLoad(prime.load) ||
@@ -1743,11 +1823,18 @@ class PlayerService : Service() {
         // Stop, replace, advance and reconnect all retire the owner under
         // this monitor. The clock wait must never hold it.
         synchronized(cacheGenerationLock) {
-            if (!current()) return
-            if (item.type == "image") ctl.showImage(uri, itemId = item.itemId) else ctl.play()
-            if (!current()) return
-            persistLastTask(pl.playlistId, index, seekMs)
+            if (!current() || playState == "error") return
+            if (item.type == "image") bindPlayback(ctl, item)
             playState = "playing"
+            if (item.type == "image") ctl.showImage(uri, itemId = item.itemId) else ctl.play()
+            if (!current() || playState != "playing") return
+            persistLastTask(pl.playlistId, index, seekMs)
+            if (accepted != null && !pl.sync) {
+                // This handshake gated one start only. Do not reopen the direct
+                // path until the scheduled owner has actually started playback.
+                directPush = pl.pushId
+                directRequiresMarker = true
+            }
             MainActivity.instance?.hideIdle()
             startTimeline(pl, item, syncSessionId, playAt, seekMs, loop)
         }
@@ -1893,35 +1980,53 @@ class PlayerService : Service() {
     }
 
     // --- §9.3 controls -----------------------------------------------
-    private fun hPause(payload: Json.Obj) {
-        if (!targetsMe(payload)) return
-        synchronized(cacheGenerationLock) {
-            retirePendingStart()
-            cancelLoopBoundarySync("pause")
-            if (currentItem()?.type == "image" && playState != "paused") {
-                pausedDwellMs = dwellDeadlineMs?.let { (it - dwellNowMs()).coerceAtLeast(0L) }
-                pausedDwellItem = currentItem()?.itemId
-                pausedCarousel = activeCarousel
-                dwellGeneration++
-                dwellTimer.getAndSet(null)?.cancel()
-                dwellDeadlineMs = null
-            }
-            playState = "paused"
-            controllerRef?.pause()
-        }
+    private fun canControl(item: MediaItem): Boolean {
+        if (serviceDestroyed || runtimeModeState.current == PlaybackMode.STANDBY) return false
+        val owner = playbackOwner
+        if (owner != null) return ownsPlayback(owner)
+        // A local still's dwell can exist independently of a video controller.
+        return item.type == "image" && (dwellDeadlineMs != null || pausedDwellItem == item.itemId)
     }
 
-    private fun hResume(payload: Json.Obj) {
-        if (!targetsMe(payload)) return
+    private fun hPause(payload: Json.Obj): Unit = synchronized(cacheGenerationLock) {
+        if (!targetsMe(payload) || runtimeModeState.current == PlaybackMode.STANDBY) return
+        // A second pause cancels a scheduled resume. A queued start is retired
+        // to idle, never converted into a paused decoder that resume can release.
+        retirePendingStart()
+        val item = currentItem() ?: return
+        if (playState != "playing" || !canControl(item)) return
+        cancelLoopBoundarySync("pause")
+        if (item.type == "image") {
+            pausedDwellMs = dwellDeadlineMs?.let { (it - dwellNowMs()).coerceAtLeast(0L) }
+            pausedDwellItem = item.itemId
+            pausedCarousel = activeCarousel
+            dwellGeneration++
+            dwellTimer.getAndSet(null)?.cancel()
+            dwellDeadlineMs = null
+        } else controllerRef?.pause()
+        playState = "paused"
+    }
+
+    private fun hResume(payload: Json.Obj): Unit = synchronized(cacheGenerationLock) {
+        val item = currentItem() ?: return
+        // Check before touching scheduledStart: READY/primed is not paused.
+        if (!targetsMe(payload) || playState != "paused" || !canControl(item)) return
         val playAt = payload["play_at"].asLongOrNull()
         if (playAt != null && playAt > 0) {
             val localTarget = clock.toLocal(playAt)
-            val job = scope.launch {
-                val delayMs = (localTarget - System.currentTimeMillis()).coerceAtLeast(0)
-                delay(delayMs)
-                resumePlayback()
+            val localGroup = settings.groupId
+            val owner = playbackOwner
+            val job = scope.launch(start = CoroutineStart.LAZY) {
+                delay((localTarget - System.currentTimeMillis()).coerceAtLeast(0))
+                val self = currentCoroutineContext()[Job] ?: return@launch
+                synchronized(cacheGenerationLock) {
+                    if (!self.isActive || scheduledStart.get() !== self || owner !== playbackOwner ||
+                        localGroup != settings.groupId || currentItem()?.itemId != item.itemId) return@launch
+                    resumePlayback()
+                }
             }
             scheduledStart.getAndSet(job)?.cancel()
+            job.start()
         } else {
             scheduledStart.getAndSet(null)?.cancel()
             resumePlayback()
@@ -1929,11 +2034,12 @@ class PlayerService : Service() {
     }
 
     private fun resumePlayback(): Unit = synchronized(cacheGenerationLock) {
-        controllerRef?.play()
+        val item = currentItem() ?: return
+        if (playState != "paused" || !canControl(item)) return
         playState = "playing"
+        if (item.type != "image") controllerRef?.play()
         val remaining = pausedDwellMs
-        val item = currentItem()
-        if (remaining != null && item != null && item.itemId == pausedDwellItem && item.type == "image") {
+        if (remaining != null && item.itemId == pausedDwellItem && item.type == "image") {
             val carousel = pausedCarousel
             pausedDwellMs = null
             pausedDwellItem = null
@@ -1945,13 +2051,13 @@ class PlayerService : Service() {
                 scheduleDwell(item, remaining, target)
             } else scheduleDwell(item, remaining, null)
         }
-        MainActivity.instance?.hideIdle()
+        if (runtimeModeState.current == PlaybackMode.VISUAL) MainActivity.instance?.hideIdle()
     }
 
     private fun hStop(payload: Json.Obj): Unit = synchronized(cacheGenerationLock) {
         if (!targetsMe(payload)) return
         cancelMediaOwners("stop")
-        persistLastTaskNull()
+        if (runtimeModeState.current == PlaybackMode.VISUAL) persistLastTaskNull()
         MainActivity.instance?.showIdle()
     }
 
@@ -2189,7 +2295,9 @@ class PlayerService : Service() {
      */
     private fun advance(delta: Int, explicit: Boolean = false): Unit = synchronized(cacheGenerationLock) {
         if (runtimeModeState.current != PlaybackMode.VISUAL || (!explicit && playState != "playing")) return
-        retirePendingStart()
+        // An ordinary EOF is not a new user command. Keep the independently
+        // adopted push eligible for subsequent direct group starts.
+        if (explicit) retirePendingStart()
         val pl = playlist ?: return
         if (pl.items.isEmpty()) return
         cancelLoopBoundarySync("advance")
@@ -2214,11 +2322,13 @@ class PlayerService : Service() {
         readyFile?.let { downloader.touch(it) } // §6 LRU: mark just-used
         val source = readyFile?.absolutePath ?: item.url
         val ctl = controllerRef
+        restoreTask.getAndSet(null)?.cancel()
+        if (ctl != null) bindPlayback(ctl, item) else playbackOwner = null
+        playState = "playing"
         if (item.type == "image") {
             ctl?.showImage(source, itemId = item.itemId)
             armDwell(item)
         } else {
-            ctl?.onVideoEnded = { onCurrentEnded() }
             // API19 SurfaceView has no PixelCopy. Prefer the near-fullscreen freeze
             // JPEG (not the small controller thumb), then rebuild the ONE MediaPlayer.
             // The backend's real first-frame callback removes it; any error removes it too.
@@ -2230,7 +2340,6 @@ class PlayerService : Service() {
                 "overlay_cached=$overlay loop_strategy=${TransitionPolicy.loopStrategy(pl.items.size, pl.loopMode)}")
             ctl?.loadAndPlay(source, 0, singleLoop(pl), preserveOverlay = overlay)
         }
-        playState = "playing"
         persistLastTask(pl.playlistId, newIndex, 0)
         MainActivity.instance?.hideIdle()
     }
@@ -2275,20 +2384,25 @@ class PlayerService : Service() {
      *  forward. Fired on the main thread, so hop to a coroutine for the I/O.
      *  When a multi-item synced carousel owns the timeline, step on the master
      *  clock instead of local EOF so every box shares the same next play_at. */
-    private fun onCurrentEnded() {
-        if (runtimeModeState.current != PlaybackMode.VISUAL) return
-        val carousel = activeCarousel
-        val pl = playlist
-        if (carousel != null && pl != null &&
-            CarouselSyncPolicy.shouldOwnAutoAdvance(
-                itemCount = pl.items.size,
-                loopModeAll = pl.loopMode == LoopMode.ALL,
-                playlistSync = pl.sync,
-                singleItemOemLoop = singleLoop(pl),
-            )) {
-            scope.launch { advanceSyncedCarousel(carousel, pl) }
-        } else {
-            scope.launch { advance(+1) }
+    private fun onCurrentEnded(owner: PlaybackOwner) {
+        scope.launch {
+            val (carousel, pl) = synchronized(cacheGenerationLock) {
+                if (!ownsPlayback(owner) || playState != "playing") return@launch
+                val active = playlist ?: return@launch
+                val epoch = activeCarousel
+                if (epoch == null || !CarouselSyncPolicy.shouldOwnAutoAdvance(
+                        itemCount = active.items.size,
+                        loopModeAll = active.loopMode == LoopMode.ALL,
+                        playlistSync = active.sync,
+                        singleItemOemLoop = singleLoop(active),
+                    )) {
+                    advance(+1)
+                    return@launch
+                }
+                epoch to active
+            }
+            // Snapshot can wait for main. Never take it under the state lock.
+            advanceSyncedCarousel(carousel, pl)
         }
     }
 
@@ -2319,7 +2433,7 @@ class PlayerService : Service() {
                 ?: cur.durationMs?.takeIf { it > 0 } ?: 0L
         }
         synchronized(cacheGenerationLock) {
-            if (activeCarousel != epoch || playState != "playing") return
+            if (activeCarousel !== epoch || playState != "playing") return
             if (pl.playlistId != epoch.playlistId) return
             if (pl.pushId != null && epoch.pushId.isNotEmpty() && pl.pushId != epoch.pushId) return
             val nextIdx = CarouselSyncPolicy.nextIndex(
@@ -2357,34 +2471,41 @@ class PlayerService : Service() {
         TransitionPolicy.loopStrategy(pl.items.size, pl.loopMode) ==
             TransitionPolicy.LoopStrategy.OEM_CONTINUOUS
 
-    private fun hSetVolume(payload: Json.Obj) {
-        if (!targetsMe(payload)) return
-        val vol = payload["volume"].asIntOrNull() ?: settings.volume
-        settings.volume = vol
-        controllerRef?.currentVolumePercent = vol
-        controllerRef?.setVolume(vol)
+    private fun applyAudio(ctl: PlayerController? = controllerRef) {
+        ctl?.setAudio(settings.volume, settings.muted || !audioMaster)
     }
 
-    private fun hSetMute(payload: Json.Obj) {
+    private fun hSetVolume(payload: Json.Obj): Unit = synchronized(cacheGenerationLock) {
         if (!targetsMe(payload)) return
-        val muted = payload["muted"].asBoolOrNull() ?: settings.muted
-        settings.muted = muted
-        controllerRef?.setMuted(muted)
+        settings.volume = payload["volume"].asIntOrNull() ?: settings.volume
+        applyAudio()
     }
 
-    private fun hSetAudioMaster(payload: Json.Obj) {
+    private fun hSetMute(payload: Json.Obj): Unit = synchronized(cacheGenerationLock) {
+        if (!targetsMe(payload)) return
+        settings.muted = payload["muted"].asBoolOrNull() ?: settings.muted
+        applyAudio()
+    }
+
+    private fun hSetAudioMaster(payload: Json.Obj): Unit = synchronized(cacheGenerationLock) {
         // §9.3: device_ids lists who outputs sound; others mute. No list = all.
         val ids = payload["device_ids"].asArrayOrNull()
-        audioMaster = if (ids == null) true
-        else ids.mapNotNull { it.asString() }.contains(settings.deviceId)
-        val muted = !audioMaster
-        settings.muted = muted
-        controllerRef?.setMuted(muted)
+        audioMaster = ids == null || ids.any { it.asString() == settings.deviceId }
+        settings.muted = !audioMaster
+        applyAudio()
     }
 
     private fun hAssignGroup(payload: Json.Obj) {
         if (payload["device_id"].asString() != settings.deviceId) return
-        payload["group_id"].asString()?.let { settings.groupId = it }
+        payload["group_id"].asString()?.let { updateGroup(it) }
+    }
+
+    /** Reassignment retires future starts, not the already playing decoder. */
+    internal fun updateGroup(next: String): Boolean = synchronized(cacheGenerationLock) {
+        if (settings.groupId == next) return false
+        retirePendingStart()
+        settings.groupId = next
+        true
     }
 
     // --- §19 remote configuration ------------------------------------
@@ -2451,17 +2572,23 @@ class PlayerService : Service() {
             }
         }
         payload["group_id"].asString()?.trim()?.takeIf { it.isNotBlank() }?.let { next ->
-            if (next != settings.groupId) { settings.groupId = next; changed["group_id"] = Json.Str(next) }
+            if (updateGroup(next)) changed["group_id"] = Json.Str(next)
         }
-        payload["volume"].asIntOrNull()?.let { next ->
-            val vol = next.coerceIn(0, 100)
-            if (vol != settings.volume) {
-                settings.volume = vol; controllerRef?.currentVolumePercent = vol; controllerRef?.setVolume(vol)
-                changed["volume"] = Json.Num.of(vol)
+        synchronized(cacheGenerationLock) {
+            payload["volume"].asIntOrNull()?.let { next ->
+                val vol = next.coerceIn(0, 100)
+                if (vol != settings.volume) {
+                    settings.volume = vol
+                    changed["volume"] = Json.Num.of(vol)
+                }
             }
-        }
-        payload["muted"].asBoolOrNull()?.let { next ->
-            if (next != settings.muted) { settings.muted = next; controllerRef?.setMuted(next); changed["muted"] = Json.Bool(next) }
+            payload["muted"].asBoolOrNull()?.let { next ->
+                if (next != settings.muted) {
+                    settings.muted = next
+                    changed["muted"] = Json.Bool(next)
+                }
+            }
+            if ("volume" in changed || "muted" in changed) applyAudio()
         }
         if (changed.isNotEmpty()) settings.bumpConfigRevision()
         if (changed.isNotEmpty()) try { sendStatus() } catch (_: Exception) {}
@@ -2820,16 +2947,16 @@ class PlayerService : Service() {
             // flipped it the instant ExoPlayer failed (fast path); (b) a snapshot
             // error while we still think we're playing — the pre-B1 fallback for
             // any error that slipped past the callback. Either one recovers.
-            val generation = modeGeneration.get()
-            val err = controllerRef?.snapshot()?.error
+            val owner = playbackOwner ?: continue
+            val err = owner.controller.snapshot().error
             val allMusicFailed = runtimeModeState.current == PlaybackMode.MUSIC &&
                 musicPlaylist?.items?.isNotEmpty() == true &&
                 musicFailures.containsAll(musicPlaylist?.items?.map { it.itemId } ?: emptyList())
-            if (runtimeModeState.current != PlaybackMode.STANDBY && !allMusicFailed &&
-                (playState == "error" || (err != null && playState == "playing"))) {
+            if (ownsPlayback(owner) && !allMusicFailed &&
+                (playState == "error" || (err != null && playState == "playing" && currentItem()?.type != "image"))) {
                 logEvent("watchdog_recover playState=$playState snapErr=${err ?: "none"}")
                 pushError("player:${err ?: "state-error"}")
-                resumeLast(generation)
+                resumeLast(owner.generation, expected = owner)
             }
         }
     }
@@ -2903,8 +3030,9 @@ class PlayerService : Service() {
      *  never the desktop. Falls back to the idle (black) screen. */
     private suspend fun resumeLast() = resumeLast(modeGeneration.get())
 
-    private suspend fun resumeLast(generation: Long) {
-        if (generation != modeGeneration.get() || musicStopped) return
+    private suspend fun resumeLast(generation: Long, expected: PlaybackOwner? = null) {
+        val context = currentCoroutineContext()
+        if (generation != modeGeneration.get() || musicStopped || !context.isActive || serviceDestroyed) return
         val ctl = controllerRef
         if (ctl == null) {
             // BootReceiver starts PlayerService and MainActivity almost together.
@@ -2923,46 +3051,44 @@ class PlayerService : Service() {
             }
             PlaybackMode.MUSIC -> {
                 MainActivity.instance?.showIdle()
-                playNextMusic(generation)
+                playNextMusic(generation, expected = expected)
                 return
             }
             PlaybackMode.VISUAL -> Unit
         }
-        val task = mediaStore.getLastTask()
-        if (task == null) {
-            MainActivity.instance?.showIdle()
-            return
-        }
-        val pl = resolvePlaylist(task.playlistId)
-        if (pl == null || task.index !in pl.items.indices) {
-            MainActivity.instance?.showIdle()
-            return
-        }
         synchronized(cacheGenerationLock) {
-            if (generation != modeGeneration.get() || runtimeModeState.current != PlaybackMode.VISUAL) return
+            if (!context.isActive || serviceDestroyed || ctl !== controllerRef ||
+                generation != modeGeneration.get() || runtimeModeState.current != PlaybackMode.VISUAL ||
+                (expected != null && !ownsPlayback(expected))) return
+            val task = mediaStore.getLastTask()
+            val pl = task?.let { resolvePlaylist(it.playlistId) }
+            if (task == null || pl == null || task.index !in pl.items.indices) {
+                MainActivity.instance?.showIdle()
+                return
+            }
             playlist = pl
             index = task.index
             updateCacheProtection(pl)
+            cancelDwell()
+            // Keep a live sync epoch on UI/watchdog recovery, but invalidate
+            // completions queued against the old decoder before its snapshot.
+            activeCarousel = activeCarousel?.copy()
+            val item = pl.items[task.index]
+            val readyFile = downloader.readyPath(item.itemId)
+            readyFile?.let { downloader.touch(it) }
+            val source = readyFile?.absolutePath ?: item.url
+            // LastTask identifies the playback position. Audio preferences may
+            // have changed since that checkpoint and are authoritative now.
+            bindPlayback(ctl, item)
+            playState = "playing"
+            if (item.type == "image") {
+                ctl.showImage(source, itemId = item.itemId)
+                armDwell(item)
+            } else {
+                ctl.loadAndPlay(source, task.seekMs, singleLoop(pl))
+            }
+            MainActivity.instance?.hideIdle()
         }
-        cancelDwell()
-        val item = pl.items[task.index]
-        val readyFile = downloader.readyPath(item.itemId)
-        readyFile?.let { downloader.touch(it) } // §6 LRU: mark just-used
-        val source = readyFile?.absolutePath ?: item.url
-        settings.volume = task.volume
-        settings.muted = task.muted
-        ctl.currentVolumePercent = task.volume
-        if (item.type == "image") {
-            ctl.showImage(source, itemId = item.itemId)
-            armDwell(item)
-        } else {
-            ctl.onVideoEnded = { onCurrentEnded() }
-            ctl.loadAndPlay(source, task.seekMs, singleLoop(pl))
-        }
-        ctl.setVolume(task.volume)
-        ctl.setMuted(task.muted)
-        playState = "playing"
-        MainActivity.instance?.hideIdle()
     }
 
     /** Called by MainActivity after PlayerController + surfaces are ready. */
@@ -2974,6 +3100,12 @@ class PlayerService : Service() {
     private fun launchRestore(explicit: Boolean = false): Unit = synchronized(cacheGenerationLock) {
         if (explicit) musicStopped = false
         if (musicStopped) return
+        if (runtimeModeState.current == PlaybackMode.VISUAL &&
+            (readyStart != null || prepareWaiter.get()?.isActive == true || scheduledStart.get()?.isActive == true)) {
+            // Recreating the UI cannot release a barrier or an armed start.
+            if (!explicit) return
+            retirePendingStart()
+        }
         val generation = modeGeneration.get()
         restoreTask.getAndSet(null)?.cancel()
         restoreTask.set(scope.launch { resumeLast(generation) })
@@ -2988,30 +3120,48 @@ class PlayerService : Service() {
      * "error",让 §5 status 如实上报。watchdogLoop 的 5s 恢复逻辑保持不变作为兜底。
      */
     @Volatile private var wiredController: PlayerController? = null
-    private fun wireController() {
+    private fun wireController(): Unit = synchronized(cacheGenerationLock) {
         val ctl = controllerRef ?: return
-        // Track by instance identity: MainActivity builds a NEW PlayerController on
-        // every onCreate (activity recreation), so a plain boolean would leave the
-        // fresh controller un-wired. Re-wire whenever the instance changes.
         if (wiredController === ctl) return
         wiredController = ctl
         ctl.logSink = { msg -> logEvent("video_backend=${ctl.backend.id} $msg") }
-        ctl.onPlayerError = error@{ code ->
-            val generation = modeGeneration.get()
-            if (serviceDestroyed || controllerRef !== ctl || musicStopped) return@error
-            val failedMusicId = musicQueue.current
-            logEvent("player_error code=$code prevState=$playState item=${currentItem()?.itemId ?: "none"}")
-            pushError("player:$code")
-            playState = "error"
-            if (runtimeModeState.current == PlaybackMode.MUSIC && failedMusicId != null) {
-                musicFailures = musicFailures + failedMusicId
-                scope.launch {
-                    delay(250)
-                    playNextMusic(generation)
-                }
+        if (playbackOwner?.controller !== ctl) bindPlayback(ctl, currentItem())
+        logEvent("controller_wired")
+    }
+
+    /** Called under cacheGenerationLock before dispatching each load. */
+    private fun bindPlayback(ctl: PlayerController, item: MediaItem?) {
+        val owner = PlaybackOwner(ctl, modeGeneration.get(), runtimeModeState.current, item?.itemId)
+        playbackOwner = owner
+        applyAudio(ctl)
+        ctl.onPlayerError = { code -> onPlaybackError(owner, code) }
+        ctl.onVideoEnded = when {
+            item == null || item.type == "image" -> null
+            owner.mode == PlaybackMode.MUSIC -> ({
+                scope.launch { playNextMusic(owner.generation, expected = owner) }
+                Unit
+            })
+            else -> ({ onCurrentEnded(owner) })
+        }
+    }
+
+    private fun ownsPlayback(owner: PlaybackOwner): Boolean =
+        !serviceDestroyed && !musicStopped && playbackOwner === owner && controllerRef === owner.controller &&
+            modeGeneration.get() == owner.generation && runtimeModeState.current == owner.mode &&
+            owner.mode != PlaybackMode.STANDBY && currentItem()?.itemId == owner.itemId
+
+    private fun onPlaybackError(owner: PlaybackOwner, code: String): Unit = synchronized(cacheGenerationLock) {
+        if (!ownsPlayback(owner) || playState == "idle" || playState == "error") return
+        logEvent("player_error code=$code prevState=$playState item=${owner.itemId ?: "none"}")
+        pushError("player:$code")
+        playState = "error"
+        if (owner.mode == PlaybackMode.MUSIC && owner.itemId != null) {
+            musicFailures = musicFailures + owner.itemId
+            scope.launch {
+                delay(250)
+                playNextMusic(owner.generation, expected = owner)
             }
         }
-        logEvent("controller_wired")
     }
 
     companion object {

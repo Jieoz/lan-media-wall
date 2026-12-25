@@ -87,8 +87,8 @@ emit() {
   echo "LAN Media Wall — control-plane diagnostic"
   echo "time=$(date -u +%Y-%m-%dT%H:%M:%SZ)  device=${SERIAL:-single}  pkg=$PKG"
   echo "corpus_bytes=$(wc -c <"$CORPUS" 2>/dev/null || echo 0)"
-  echo "NOTE: absence of a signal below is itself evidence (e.g. no update_app"
-  echo "line => the controller never dispatched an update to this box)."
+  echo "NOTE: NOT SEEN means only that the collected logs lack this signal."
+  echo "Missing or partial logs cannot establish that an action never occurred."
 } >"$REPORT"
 
 section "identity / transport / topology (routing decision + peer identity)"
@@ -101,7 +101,7 @@ section "status TX + online reporting (why devices show online=null)"
 emit "status tx" 'sendStatus|online=|status sent|status send'
 
 section "update dispatch / install result (was an update ever attempted?)"
-emit "update" 'update_app|reportUpdate|installing|install-failed|rejected reason=|daemon:error|pm install'
+emit "update" 'UPDATE_STAGE=|update_app|reportUpdate|installing|install-failed|rejected reason=|daemon:error|pm install'
 
 section "playlist mode + index transitions (append/replace, prev/next)"
 emit "playlist" 'playlist mode=|transition to=|idx=|current_index|index='
@@ -116,11 +116,11 @@ emit "errors" 'player_error|watchdog_recover|ERROR|Exception|error '
 section "verdict (heuristic — confirm against real device)"
 {
   grep -qaE 'update_app' "$CORPUS" && echo "update_app: DISPATCH SEEN" \
-    || echo "update_app: NOT SEEN — controller never sent update to this box (matches E0001)"
+    || echo "update_app: NOT SEEN — check update stages and controller logs"
   grep -qaE 'sync_start' "$CORPUS" && echo "sync_start: TIMING SEEN" \
-    || echo "sync_start: NOT SEEN — no synced start executed"
+    || echo "sync_start: NOT SEEN in collected logs"
   grep -qaE 'playlist mode=append' "$CORPUS" && echo "append: SEEN" \
-    || echo "append: NOT SEEN — only replace pushes (prev/next may collapse to last item)"
+    || echo "append: NOT SEEN in collected logs"
   grep -qaE 'online=true' "$CORPUS" && echo "online=true: player DID report online" \
     || echo "online=true: NOT SEEN in player log — check controller consumption path"
 } >>"$REPORT"

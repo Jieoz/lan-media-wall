@@ -179,9 +179,26 @@ jobs:
           test "$(find release -maxdepth 1 -type f | wc -l)" -eq 11
           ls -la release
 
+      - name: Read notes for the exact release tag
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          version = os.environ['GITHUB_REF_NAME'].removeprefix('v')
+          chapters = re.split(r'^## ', Path('CHANGELOG.md').read_text(encoding='utf-8'), flags=re.M)[1:]
+          notes, = (part.partition('\n')[2].strip() for part in chapters
+                    if part.partition('\n')[0].strip() == version)
+          if not notes:
+              raise SystemExit('Empty release notes')
+          Path('release-notes.md').write_text(notes + '\n', encoding='utf-8')
+          PY
+
       - name: Publish verified assets without rebuilding
         uses: softprops/action-gh-release@v2
         with:
           files: release/*
           fail_on_unmatched_files: true
-          generate_release_notes: true
+          body_path: release-notes.md
+          generate_release_notes: false
+          draft: false
+          prerelease: false

@@ -29,6 +29,7 @@ EXE_MEMBER = "android_ota/android_ota_diag.exe"
 REQUIRED_MEMBERS = (
     LAUNCHER,
     EXE_MEMBER,
+    "qzx_control_plane_diag.sh",
     "android_ota/android_ota_diag.py",
     "android_ota/profiles/standard-pm.json",
     "android_ota/profiles/qzx-yunos-4.4.json",

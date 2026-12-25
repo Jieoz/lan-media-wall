@@ -158,6 +158,9 @@ class Registry:
             if platform:
                 dev.platform = platform
             if app_version:
+                if dev.app_version != app_version:
+                    for field in ('update_state', 'update_detail', 'update_version_code'):
+                        dev.last_status.pop(field, None)
                 dev.app_version = app_version
             if ip:
                 dev.last_ip = ip
@@ -183,6 +186,13 @@ class Registry:
             if dev is None:
                 dev = Device(device_id=device_id)
                 self._devices[device_id] = dev
+            # update_status is an event, not part of the periodic status frame.
+            # Do not resurrect ordinary fields omitted by a fresh snapshot.
+            if 'update_state' not in status and 'update_state' in dev.last_status:
+                status = dict(status)
+                for field in ('update_state', 'update_detail', 'update_version_code'):
+                    if field in dev.last_status:
+                        status[field] = dev.last_status[field]
             dev.last_status = status
             dev.online = bool(status.get("online", True))
             dev.last_seen = _now_ms()

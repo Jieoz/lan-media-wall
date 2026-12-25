@@ -1,9 +1,8 @@
 # remote_flutter — LAN Media Wall 遥控端 (controller)
 
-> **版本 v1.19.16+1206。** 本版绑定 P2P 同步会话代次、及时释放 ready 栅栏、
-> 按设备当前组执行单播，并在追加播放前核验活动节目单身份。
-> 媒体令牌的传输策略
-> 可明确配置；详细变更见根目录 CHANGELOG。以下版本为历史变更。
+> **版本 v1.19.17+1207。** 还原 P2P 时显示可选数量和设备墙总数。离线、未上报配置能力或不支持
+> 切换连接方式的播放端仍列出，但不能选中。还原需要逐台确认，状态变化会取消失效的选择。
+> 回读历史节目单不会切回旧分组。详细变更见根目录 CHANGELOG。以下版本为历史变更。
 >
 > **v1.19.8：批量上传修复与重复入口清理（控制端本版有功能改动）。**
 > 1. **修复 Android 上音乐只能一个一个加。** 根因是选择器参数：`FileType.custom` +
@@ -225,7 +224,7 @@
 LAN 媒体墙的 Flutter 遥控端。连接 broker、查看设备墙、下发播放控制。严格遵守
 [`../protocol_spec.md`](../protocol_spec.md) v1 合同。
 
-> **版本 `1.19.16+1206` 来自 `pubspec.yaml`。** CI 从 pubspec 派生 `flutter build apk --build-name=<pubspec name> --build-number=<pubspec code>` 把版本号烧进 APK；播放端 `build.gradle.kts` 也从同一行派生，改 pubspec 即全端同步。正式 Release 要求同一 SHA 的全平台门禁与资产核验。
+> **版本 `1.19.17+1207` 来自 `pubspec.yaml`。** CI 从 pubspec 派生 `flutter build apk --build-name=<pubspec name> --build-number=<pubspec code>` 把版本号烧进 APK；播放端 `build.gradle.kts` 也从同一行派生，改 pubspec 即全端同步。正式 Release 要求同一 SHA 的全平台门禁与资产核验。
 >
 > **v1.14.10**：修复真实 P2P 控制面误选路——播放端明确声明 `topology=p2p` 时忽略兼容 `broker_hint`，控制端建立逐台直连并消费 `status/time_sync`，设备卡从「已发现」正常推进到「已连接」；单台改名/设组/音量也沿同一真实链路投递，UI 明确提示命令已投递。
 >

@@ -50,14 +50,18 @@ class LiveCacheBackend(
     // content_key -> physical File, populated by buildSnapshot() and reused by
     // sizeOf()/delete() within the same run.
     private val keyToPath = LinkedHashMap<String, File>()
-    // content_key -> the ids that resolve to it (for prune fan-out is handled by
-    // the snapshot; this only aids delete()). Not strictly needed but kept
-    // symmetric with the Windows adapter's key maps.
+    /** READY IDs from the same path scan as the snapshot, not a second inventory. */
+    var readyItemIds: Set<String> = emptySet()
+        private set
 
     // --- Backend contract --------------------------------------------
     override fun contentKeyOf(item: MediaItem): String? = contentKey(item, null)
 
     override fun currentPushId(): String? = view.activePlaylist()?.pushId
+
+    // Compare the live, immutable playlist definitions (including music) rather
+    // than rescanning the filesystem under the player's generation monitor.
+    override fun referenceState(): Any = Triple(view.activePlaylist(), view.currentItem(), view.lastTask())
 
     override fun inventory(): List<MediaItem> {
         // Everything physically READY on disk, enriched with playlist metadata
@@ -73,8 +77,9 @@ class LiveCacheBackend(
     override fun buildSnapshot(): CacheReferenceSnapshot {
         keyToPath.clear()
         // Physical path index: real on-disk paths for ready + in-flight items.
-        val realPaths = HashMap<String, File>()
-        for ((id, f) in downloader.readyPaths()) realPaths[id] = f
+        val ready = downloader.readyPaths()
+        readyItemIds = ready.keys
+        val realPaths = HashMap(ready)
         for ((id, f) in downloader.inflightPaths()) if (f != null) realPaths[id] = f
 
         // Resolve every group's items to a content key, recording key→path so
@@ -85,7 +90,8 @@ class LiveCacheBackend(
             keyToPath.getOrPut(key) { path }
         }
 
-        val inv = inventory()
+        // Real paths supply all inventory identity, including orphaned aliases.
+        val inv = readyItemIds.map { bareItem(it) }
         val active = activeItems()
         val playing = playingItem()
         val prepared = preparedItems()

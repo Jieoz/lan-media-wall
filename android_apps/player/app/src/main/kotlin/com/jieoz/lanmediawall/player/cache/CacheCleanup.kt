@@ -53,6 +53,8 @@ class CacheCleanup(
         /** Physical size of the blob, or null when the file is already gone. */
         fun sizeOf(contentKey: String): Long?
         fun currentPushId(): String?
+        /** Immutable player references that can change without changing push_id. */
+        fun referenceState(): Any? = null
         /** Physically delete + return true on success (false = delete_failed). */
         fun delete(contentKey: String): Boolean
         /** Prune in-memory/persistent index for these ids. */
@@ -122,7 +124,9 @@ class CacheCleanup(
             }
             journal[request.requestId]?.let { return it.copy(idempotentReplay = true) }
 
-            val observed = observeGeneration()
+            val (observed, references) = synchronized(genLock) {
+                backend.currentPushId() to backend.referenceState()
+            }
 
             // fail-closed generation guard (pre-plan)
             if (request.expectedPushId != null && request.expectedPushId != observed) {
@@ -141,7 +145,7 @@ class CacheCleanup(
                     dryRun = true)
             }
 
-            return commitLocked(request, plan, observed)
+            return commitLocked(request, plan, observed, references)
         }
     }
 
@@ -156,20 +160,21 @@ class CacheCleanup(
      * (fail-closed). Held only for the fast re-check + deletes, not the scan.
      */
     private fun commitLocked(request: Request, plan: Plan,
-                             observed: String?): CleanupResult {
-        synchronized(genLock) {
-            val recheck = backend.currentPushId()
-            if (recheck != observed ||
-                (request.expectedPushId != null && request.expectedPushId != recheck)) {
-                return abort(request, GENERATION_CHANGED, recheck)
-            }
-
-            val (deleted, failed) = commit(plan)
-            val result = render(request, plan, recheck, deleted = deleted,
-                failed = failed, dryRun = false)
-            journal[request.requestId] = result
-            return result
+                             observed: String?, references: Any?): CleanupResult {
+        val (recheck, committed) = synchronized(genLock) {
+            val current = backend.currentPushId()
+            // APPEND and music changes do not necessarily move the visual push.
+            val unchanged = current == observed && references == backend.referenceState()
+            current to (if (unchanged) commit(plan) else null)
         }
+        // The transaction lock still serializes cleanup; summary() rescans storage
+        // and must not hold up playlist adoption, even on the abort path.
+        if (committed == null) return abort(request, GENERATION_CHANGED, recheck)
+        val (deleted, failed) = committed
+        val result = render(request, plan, recheck, deleted = deleted,
+            failed = failed, dryRun = false)
+        journal[request.requestId] = result
+        return result
     }
 
     // --- planning (shared by dry-run + commit) ----------------------

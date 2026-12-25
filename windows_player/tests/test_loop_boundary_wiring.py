@@ -130,6 +130,23 @@ def test_paused_decoder_is_not_corrected(tmp_path):
     assert p._loop_correction_count == 0
 
 
+def test_paused_mpv_snapshot_skips_boundary_seek(tmp_path):
+    from mpv_controller import MpvController
+
+    p = player(tmp_path)
+    ctl = MpvController('unused')
+    ctl.get_property_safe = {'time-pos': 59.8, 'duration': 60, 'pause': True,
+                             'idle-active': False}.get
+    p._snap = ctl.snapshot()
+    assert p._snap['paused'] and p._snap['position_ms'] == 59_800
+    p.clock.master_now = lambda: 70_050
+    p._loop_sync = {'session_id': 's', 'item_id': 'i', 'play_at': 10_000,
+                    'base_seek_ms': 0}
+    asyncio.run(_drive_until_sampled(p, p._loop_sync, 60_000, timeout_s=0.25))
+    assert any(fn == 'snapshot' for fn, *_ in p.mpv_calls)
+    assert seeks(p) == []
+
+
 def test_music_mode_does_not_get_video_loop_corrections(tmp_path):
     # A box in MUSIC mode has no video timeline; seeking it would jump the track.
     p = player(tmp_path, position_ms=59_800)

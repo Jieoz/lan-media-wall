@@ -1,9 +1,16 @@
 # LAN Media Wall — Broker
 
-Central coordinator for the LAN media wall. Players (Windows/Android) and
+Central coordinator for the LAN media wall. In Broker mode, players (Windows/Android) and
 controllers (Flutter) connect only to this broker over WebSocket; the broker
 owns the device registry, group assignments, the master clock, status
 aggregation, and command fan-out.
+
+## v1.19.17 — reconnection and playback
+
+Only the current connection contributes commands, status and thumbnails. A skip
+retires the addressed player's pending start without cancelling ready siblings.
+OTA progress survives ordinary status frames until the next reported stage or a
+new application version. Pairing URIs use the configured WS or WSS port.
 
 ## v1.19.1 — transparent transport-intent routing
 

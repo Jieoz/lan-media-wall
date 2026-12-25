@@ -80,6 +80,27 @@ def test_configure_device_applies_and_persists(tmp_path):
     assert status_msgs[-1].get("device_name") == "大厅左屏"
 
 
+def test_send_status_echoes_ordered_active_playlist_after_append_and_clear(tmp_path):
+    async def scenario():
+        p = _player(tmp_path)
+        p.downloader.prefetch = lambda *args, **kwargs: None
+        first = dict(playlist_id='main', push_id='job', sync=False, group_id=p.group_id,
+                     items=[dict(item_id='z', type='video', url='http://media.invalid/z')])
+        await p._on_message('playlist', first, {})
+        await p._on_message('playlist', dict(playlist_id='add', mode='append', items=[
+            dict(item_id='a', type='image', url='http://media.invalid/a')]), {})
+        await p._send_status()
+        status = p.ws.sent[-1][1]
+        assert status.get('active_playlist') == p.playlist
+        active = status['active_playlist']
+        assert active['playlist_id'] == 'main' and active['push_id'] == 'job'
+        assert [item['item_id'] for item in active['items']] == ['z', 'a']
+        await p._on_message('playlist', dict(playlist_id='main', mode='replace', items=[]), {})
+        await p._send_status()
+        assert p.ws.sent[-1][1].get('active_playlist') is None
+    asyncio.run(scenario())
+
+
 def test_send_status_includes_device_name(tmp_path):
     p = _player(tmp_path)
     p.device_name = "展示名-A"

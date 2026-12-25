@@ -1,3 +1,22 @@
+import 'broker_migration.dart';
+
+/// One dispatch owns the window. A null Broker target means restore to P2P.
+/// Persistence is acknowledged over the OLD link, not evidence of reconnection.
+class PendingTransport {
+  PendingTransport._(this.openedAt, this.requestId, this.previousRevision, this.broker);
+
+  final DateTime openedAt;
+  final String? requestId;
+  final int previousRevision;
+  final BrokerTarget? broker;
+  int? _appliedRevision;
+  int? get appliedRevision => _appliedRevision;
+
+  void acknowledge(int revision) {
+    if (revision > previousRevision) _appliedRevision ??= revision;
+  }
+}
+
 /// Tracks which Players are mid-transport-rebuild, so the device wall can stop
 /// trusting a stale Broker-side `online` flag during that window.
 ///
@@ -15,39 +34,44 @@
 /// Only a real local link observation (or the window closing) may restore the
 /// connected phase.
 ///
-/// The window opens when a transport change is dispatched and closes when either
-/// the live link reports a terminal state for that device, or [maxWindow] elapses
-/// so a lost reply can never pin a device to "reconnecting" forever.
+/// Close on a matching rejection or a verified destination link. [maxWindow]
+/// ensures a lost reply cannot pin the device to "reconnecting" forever.
 class TransportMigrationWindow {
   TransportMigrationWindow({this.maxWindow = const Duration(seconds: 45), DateTime Function()? clock})
       : _clock = clock ?? DateTime.now;
 
   final Duration maxWindow;
   final DateTime Function() _clock;
-  final Map<String, DateTime> _openedAt = {};
+  final Map<String, PendingTransport> _pending = {};
 
   /// Marks [deviceId] as rebuilding its transport. Called when the controller
   /// dispatches a transport change, before the Player tears the old link down.
-  void open(String deviceId) {
-    _openedAt[deviceId] = _clock();
+  void open(String deviceId, {
+    String? requestId,
+    int previousRevision = -1,
+    BrokerTarget? broker,
+  }) {
+    _pending[deviceId] = PendingTransport._(_clock(), requestId, previousRevision, broker);
   }
 
   /// Clears the window for [deviceId] — a live link observation arrived, so the
   /// local phase is authoritative again.
   void close(String deviceId) {
-    _openedAt.remove(deviceId);
+    _pending.remove(deviceId);
   }
 
   /// True while Broker-reported `online` must not be treated as reachability for
   /// [deviceId]. Expired windows are pruned so this stays self-healing.
-  bool isMigrating(String deviceId) {
-    final opened = _openedAt[deviceId];
-    if (opened == null) return false;
-    if (_clock().difference(opened) >= maxWindow) {
-      _openedAt.remove(deviceId);
-      return false;
+  bool isMigrating(String deviceId) => pendingFor(deviceId) != null;
+
+  PendingTransport? pendingFor(String deviceId) {
+    final pending = _pending[deviceId];
+    if (pending == null) return null;
+    if (_clock().difference(pending.openedAt) >= maxWindow) {
+      _pending.remove(deviceId);
+      return null;
     }
-    return true;
+    return pending;
   }
 
   /// Device ids currently inside the migration window (test/diagnostic use).
@@ -56,5 +80,5 @@ class TransportMigrationWindow {
   /// as a side effect; walking the live key view would throw
   /// ConcurrentModificationError the moment anything expired.
   Set<String> get migratingIds =>
-      _openedAt.keys.toList(growable: false).where(isMigrating).toSet();
+      _pending.keys.toList(growable: false).where(isMigrating).toSet();
 }

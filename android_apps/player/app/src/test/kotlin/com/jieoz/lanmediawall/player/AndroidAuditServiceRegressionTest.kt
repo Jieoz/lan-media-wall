@@ -125,7 +125,8 @@ class AndroidAuditServiceRegressionTest {
         override fun pause() {}
         override fun stop() {}
         override fun seekTo(ms: Long) {}
-        override fun setVolume(volume0to1: Float) {}
+        var gain = 1f
+        override fun setVolume(volume0to1: Float) { gain = volume0to1 }
         override fun release() {}
         override fun snapshot() = VideoSnapshot(0, 1000, playing && error == null, if (error == null) decoderState else "error", true, error)
         fun fail() { error = "decode-failed"; onError?.invoke(error!!) }
@@ -266,6 +267,227 @@ class AndroidAuditServiceRegressionTest {
         invokeSuspend(this, "rebuildTransport")
         assertSame(replacement, get(this, "link"))
         return replacement
+    }
+
+    @Test fun wallR5_groupChangeRetiresAlreadyQueuedPlayAt() = withPlayer { s, backend, _ ->
+        s.adopt(); prepare(s)
+        s.receive("play_at", command())
+        val settings = get(s, "settings") as Settings
+        s.receive("assign_group", jsonObj { put("device_id", settings.deviceId); put("group_id", "other") })
+        runCurrent()
+        assertEquals("other", settings.groupId)
+        assertEquals("old group started after reassignment", 0, backend.plays)
+        assertEquals(0L, s.store().getLastTask()!!.seekMs)
+    }
+
+    @Test fun wallR5_retiredPrepareCannotReadoptHistory() = withPlayer { s, backend, link ->
+        s.adopt(); prepare(s); s.adopt("new"); runCurrent()
+        assertNotNull(s.store().loadPlaylist("p"))
+        link.sent.clear()
+        s.receive("prepare", command(prepare = true)); runCurrent()
+        s.receive("play_at", command()); runCurrent()
+        assertEquals("new-first", s.currentItemForDebug()?.itemId)
+        assertFalse(link.sent.any { it.first == "ready" && it.second["ready"].asBoolOrNull() == true })
+        assertEquals(0, backend.plays)
+    }
+
+    @Test fun wallR5_independentBarrierAllowsNextFreshDirectStart() = withPlayer { s, backend, _ ->
+        s.adopt(sync = false)
+        s.receive("prepare", command(prepare = true, barrier = true)); runCurrent()
+        s.receive("play_at", command()); runCurrent()
+        assertEquals(1, backend.plays)
+        val next = Json.Obj(command("next-session", index = 1).entries + ("direct" to Json.Bool(true)))
+        s.receive("play_at", next); runCurrent()
+        assertEquals("p-second", s.currentItemForDebug()?.itemId)
+        assertEquals(2, backend.plays)
+        s.receive("play_at", next); runCurrent()
+        assertEquals(2, backend.plays)
+    }
+
+    @Test fun wallR5_resumeCannotBypassReadyBarrier() = withPlayer { s, backend, _ ->
+        s.adopt(); prepare(s)
+        s.receive("resume", jsonObj { put("group_id", "g") }); runCurrent()
+        assertEquals("resume released a primed decoder before play_at", 0, backend.plays)
+        s.receive("play_at", command()); runCurrent()
+        assertEquals(1, backend.plays)
+    }
+
+    @Test fun wallR5_pauseCancelsQueuedStartWithoutReleasingPrime() = withPlayer { s, backend, _ ->
+        s.adopt(); prepare(s)
+        s.receive("play_at", command()) // Enqueued on the test dispatcher, not fired yet.
+        s.receive("pause", jsonObj { put("group_id", "g") })
+        runCurrent()
+        assertEquals("queued start survived pause", 0, backend.plays)
+        s.receive("resume"); runCurrent()
+        assertEquals("resume bypassed a cancelled prime", 0, backend.plays)
+        prepare(s, "fresh"); s.receive("play_at", command("fresh")); runCurrent()
+        assertEquals(1, backend.plays)
+    }
+
+    @Test fun wallR5_pauseCancelsScheduledResume() = withPlayer { s, backend, _ ->
+        s.adopt(); prepare(s); s.receive("play_at", command()); runCurrent()
+        assertEquals(1, backend.plays)
+        s.receive("pause"); runCurrent()
+        s.receive("resume", jsonObj { put("play_at", System.currentTimeMillis() + 5000L) })
+        runCurrent()
+        assertEquals("paused", get(s, "playState"))
+        s.receive("pause"); advanceTimeBy(6000); runCurrent()
+        assertEquals("scheduled resume survived second pause", 1, backend.plays)
+        s.receive("resume"); runCurrent()
+        assertEquals(2, backend.plays)
+    }
+
+    @Test fun wallR5_pendingCompletionCannotSkipReplacementHead() = withPlayer { s, backend, _ ->
+        s.adopt(); prepare(s); s.receive("play_at", command()); runCurrent()
+        backend.onEnded!!.invoke() // advance is queued, but the replacement arrives first
+        s.adopt("new"); runCurrent()
+        assertEquals("new-first", s.currentItemForDebug()?.itemId)
+        assertEquals(0, s.store().getLastTask()!!.index)
+    }
+
+    @Test fun wallR5_imageResumeLeavesPreviousDecoderPaused() = withPlayer { s, backend, _ ->
+        val frame = Json.parse("""{"playlist_id":"p","push_id":"push-p","sync":false,"items":[
+            {"item_id":"clip","type":"video","url":"unused","size":4},
+            {"item_id":"still","type":"image","url":"unused","size":4,"duration_ms":5000}]}""") as Json.Obj
+        Playlist.fromJson(frame)!!.items.forEach { s.downloads().localPath(it).writeText("data") }
+        s.receive("playlist", frame); s.receive("resume_last"); runCurrent()
+        assertEquals(1, backend.sources.size)
+        s.receive("next"); runCurrent()
+        assertEquals("still", s.currentItemForDebug()?.itemId)
+        s.receive("pause"); s.receive("resume")
+        assertEquals("playing", s.debugPlayState())
+        s.receive("stop")
+        assertEquals("image dwell must not restart the hidden video", 0, backend.plays)
+    }
+
+    @Test fun wallR5_standbyIgnoresGroupResume() = withPlayer { s, backend, _ ->
+        s.receive("set_runtime_mode", jsonObj { put("mode", "standby"); put("request_id", "sleep") })
+        s.receive("resume", jsonObj { put("group_id", "g") }); runCurrent()
+        assertEquals("idle", s.debugPlayState())
+        assertEquals(0, backend.plays)
+    }
+
+    @Test fun wallR5_activityFirstServiceBootWiresDecoderErrors() = withPlayer { s, backend, _ ->
+        val pl = Playlist.fromJson(Json.parse("""{"playlist_id":"p","items":[
+            {"item_id":"v","type":"video","size":4,"url":"unused"}]}"""))!!
+        s.downloads().localPath(pl.items.single()).writeText("data")
+        s.store().storePlaylist(pl); s.store().setLastTask(LastTask("p", 0, 0, 50, false))
+        // Controller exists before service startup; no second UI event. Keep both I/O seams inert.
+        val offline: suspend (Long) -> Unit = { set(s, "link", Link()) }
+        set(s, "startTransport", offline)
+        set(s, "startupDaemonReconciler\$delegate", lazy {
+            com.jieoz.lanmediawall.player.update.StartupDaemonReconciler({ true }, {})
+        })
+        set(s, "scope", backgroundScope)
+        call(s, "startSubsystems"); runCurrent()
+        assertEquals(1, backend.sources.size)
+        backend.fail()
+        assertEquals("error", s.debugPlayState())
+    }
+
+    @Test fun wallR5_lateVisualErrorCannotUndoStop() = withPlayer { s, backend, _ ->
+        s.adopt(); s.onPlayerUiReady(); runCurrent()
+        assertEquals("playing", s.debugPlayState())
+        val lateError = backend.onError!!
+        s.receive("stop"); lateError("retired-decoder")
+        assertEquals("idle", s.debugPlayState())
+        assertNull(s.store().getLastTask())
+    }
+
+    @Test fun wallR5_volumeChangeDoesNotUnmuteNonMaster() = withPlayer { s, backend, _ ->
+        val id = (get(s, "settings") as Settings).deviceId
+        s.receive("set_audio_master", jsonObj { put("group_id", "g"); put("device_ids", jsonStrArr(listOf("other"))) })
+        assertFalse(s.debugAudioMaster())
+        assertEquals(0f, backend.gain, 0f)
+        s.receive("set_volume", jsonObj { put("group_id", "g"); put("volume", 40) })
+        assertEquals(0f, backend.gain, 0f)
+        s.receive("set_audio_master", jsonObj { put("group_id", "g"); put("device_ids", jsonStrArr(listOf(id))) })
+        assertEquals(0.4f, backend.gain, 0.001f)
+    }
+
+    @Test fun wallR5_restoreDoesNotRevertNewerAudioSettings() = withPlayer { s, backend, _ ->
+        s.adopt(); runCurrent()
+        s.receive("set_volume", jsonObj { put("volume", 23) })
+        s.receive("set_mute", jsonObj { put("muted", true) })
+        s.receive("resume_last"); runCurrent()
+        assertEquals(1, backend.sources.size)
+        val settings = get(s, "settings") as Settings
+        assertEquals(23, settings.volume)
+        assertTrue(settings.muted)
+        assertEquals(0f, backend.gain, 0f)
+    }
+
+    private suspend fun TestScope.startCachedMusic(s: PlayerService) {
+        val song = jsonObj {
+            put("item_id", "song"); put("type", "audio"); put("url", "unused"); put("size", 4)
+        }
+        s.downloads().localPath(MediaItem.fromJson(song)!!).writeText("data")
+        val id = (get(s, "settings") as Settings).deviceId
+        s.receive("music_playlist", jsonObj {
+            put("device_id", id); put("request_id", "songs")
+            put("playlist_id", "m"); put("revision", 1); put("items", jsonArr(listOf(song)))
+        })
+        s.receive("set_runtime_mode", jsonObj { put("mode", "music"); put("request_id", "listen") })
+        coroutineContext.job.children.toList().joinAll()
+        assertEquals("song", s.currentItemForDebug()?.itemId)
+        assertEquals("playing", s.debugPlayState())
+    }
+
+    @Test fun wallR5_clearVisualPreservesMusicState() = withPlayer { s, _, _ ->
+        s.adopt(); runCurrent(); startCachedMusic(s)
+        s.receive("playlist", jsonObj { put("playlist_id", "p"); put("items", Json.Arr(emptyList())) })
+        assertNull(s.store().loadPlaylist("p"))
+        assertEquals("song", s.currentItemForDebug()?.itemId)
+        assertEquals("playing", s.debugPlayState())
+    }
+
+    @Test fun wallR5_musicStopKeepsVisualRestoreTask() = withPlayer { s, backend, _ ->
+        s.adopt(); runCurrent(); startCachedMusic(s)
+        s.receive("stop")
+        assertEquals("idle", s.debugPlayState())
+        s.receive("set_runtime_mode", jsonObj { put("mode", "visual"); put("request_id", "watch") })
+        runCurrent()
+        assertEquals(s.downloads().readyPath("p-first")!!.absolutePath, backend.sources.last())
+        assertEquals("playing", s.debugPlayState())
+    }
+
+    @Test fun wallR5_sameMusicRevisionIgnoresRequestId() = withPlayer { s, _, link ->
+        val id = (get(s, "settings") as Settings).deviceId
+        fun submit(request: String, shuffle: Boolean) {
+            s.receive("music_playlist", jsonObj {
+                put("device_id", id); put("request_id", request)
+                put("playlist_id", "m"); put("revision", 7); put("shuffle", shuffle); put("items", Json.Arr(emptyList()))
+            })
+        }
+        submit("first", true); submit("retry", true); submit("conflict", false)
+        val results = link.sent.filter { it.first == "music_playlist_result" }.map { it.second }
+        assertEquals(listOf(true, true, false), results.map { it["ok"].asBoolOrNull() })
+        assertEquals("retry", results[1]["request_id"].asString())
+        assertEquals("revision_conflict", results.last()["error"].asString())
+    }
+
+    @Test fun wallR5_cacheStatusCannotClaimMissingFileReady() = withPlayer { s, _, _ ->
+        s.adopt(); runCurrent()
+        assertTrue(s.downloads().readyPath("p-first")!!.delete())
+        val cache = call(s, "cacheJson") as Json
+        assertEquals("ready", cache["p-second"].asString())
+        assertNotEquals("ready", cache["p-first"].asString())
+    }
+
+    @Test fun wallR5_summaryCountsSharedBytesOnlyOnce() = withPlayer { s, _, _ ->
+        val bytes = "data".toByteArray()
+        val sha = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        val frame = jsonObj {
+            put("playlist_id", "p"); put("push_id", "push-p")
+            put("items", jsonArr(listOf("a", "b").map { id -> jsonObj {
+                put("item_id", id); put("type", "video"); put("url", "unused"); put("sha256", sha)
+            } }))
+        }
+        s.downloads().localPath(Playlist.fromJson(frame)!!.items.first()).writeBytes(bytes)
+        s.receive("playlist", frame); runCurrent()
+        val summary = call(s, "cacheSummaryJson") as Json
+        assertEquals(2, summary["ready_items"].asIntOrNull())
+        assertEquals(bytes.size.toLong(), summary["total_bytes"].asLongOrNull())
     }
 
     @Test fun wallR2_barrierFetchesBothSidesAndPrimesOnlyStartIndex() = withPlayer { s, backend, link ->

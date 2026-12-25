@@ -39,8 +39,18 @@ def _bundle(members: dict[str, bytes]) -> bytes:
     return buffer.getvalue()
 
 
+def test_control_plane_diagnostic_ships_in_release_bundle():
+    workflow = (SCRIPT.parents[1] / '.github/workflows/android-build.yml').read_text(encoding='utf-8')
+    packaging = workflow.split('mkdir -p dist_tools', 1)[1].split('ls -la LANMediaWall', 1)[0]
+    stage, archive = packaging.split('(cd dist_tools && zip', 1)
+    assert 'scripts/qzx_control_plane_diag.sh' in stage
+    assert 'qzx_control_plane_diag.sh' in archive.split()
+    assert 'qzx_control_plane_diag.sh' in MODULE.REQUIRED_MEMBERS
+
+
 def _complete() -> dict[str, bytes]:
     return {
+        'qzx_control_plane_diag.sh': b'#!/bin/bash\n',
         LAUNCHER: GOOD_BAT,
         "android_ota/android_ota_diag.exe": GOOD_EXE,
         "android_ota/android_ota_diag.py": b"# python source\n",

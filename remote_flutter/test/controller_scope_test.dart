@@ -118,6 +118,68 @@ void main() {
     expect(state.deviceById('a')?.online, isTrue);
   });
 
+  WallSnapshot restoreWall({bool firstOnline = true}) => WallSnapshot(devices: [
+    for (var i = 0; i < 18; i++)
+      DeviceStatus(deviceId: 'screen-$i', deviceName: 'Panel $i',
+          online: i == 0 ? firstOnline : i != 2,
+          configCapabilities: i == 1 ? null : ConfigCapabilities(supportsTransportConfigure: i != 3)),
+  ]);
+
+  Future<void> openRestore(WidgetTester t) async {
+    await useBroker();
+    broker.onWall!(restoreWall());
+    await showPane(t, const SettingsScreen());
+    await t.tap(find.text('清除播放端 Broker 并还原 P2P'));
+    await t.pumpAndSettle();
+    expect(find.text('清除并还原'), findsOneWidget);
+  }
+
+  testWidgets('restore picker explains excluded players without allowing selection', (t) async {
+    await openRestore(t);
+    expect(find.text('可还原 15/18 · 每次一台'), findsOneWidget);
+    for (final reason in ['未上报配置能力', '设备离线', '不支持切换连接方式']) {
+      final tile = find.widgetWithText(CheckboxListTile, reason);
+      expect(t.widget<CheckboxListTile>(tile).onChanged, isNull);
+    }
+    await t.tap(find.text('Panel 0'));
+    await t.pump();
+    await t.tap(find.text('Panel 4'));
+    await t.pump();
+    expect(t.widget<CheckboxListTile>(find.widgetWithText(CheckboxListTile, 'Panel 0')).value, isFalse);
+    expect(t.widget<CheckboxListTile>(find.widgetWithText(CheckboxListTile, 'Panel 4')).value, isTrue);
+    await t.tap(find.text('取消'));
+    await t.pumpAndSettle();
+  });
+
+  testWidgets('restore picker checks the latest wall again after confirmation', (t) async {
+    await openRestore(t);
+    await t.tap(find.text('Panel 0'));
+    await t.pump();
+    await t.tap(find.text('清除并还原'));
+    await t.pumpAndSettle();
+    broker.onWall!(restoreWall(firstOnline: false));
+    await t.pump();
+    await t.tap(find.text('开始还原'));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 500));
+    expect(broker.sent.where((e) => e.type == 'transport_configure'), isEmpty);
+    expect(find.textContaining('设备离线'), findsOneWidget);
+  });
+
+  testWidgets('restore picker drops a selection when its player goes offline', (t) async {
+    await openRestore(t);
+    await t.tap(find.text('Panel 0'));
+    await t.pump();
+    expect(t.widget<FilledButton>(find.widgetWithText(FilledButton, '清除并还原')).onPressed, isNotNull);
+    broker.onWall!(restoreWall(firstOnline: false));
+    await t.pumpAndSettle();
+    expect(t.widget<FilledButton>(find.widgetWithText(FilledButton, '清除并还原')).onPressed, isNull);
+    expect(find.text('可还原 14/18 · 每次一台'), findsOneWidget);
+    expect(broker.sent.where((e) => e.type == 'transport_configure'), isEmpty);
+    await t.tap(find.text('取消'));
+    await t.pumpAndSettle();
+  });
+
   testWidgets('save and reconnect redials the same broker once and retires old wall', (t) async {
     await useBroker();
     final oldWall = broker.onWall!;

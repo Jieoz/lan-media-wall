@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../protocol/envelope.dart';
 import '../protocol/messages.dart';
+import '../protocol/remote_endpoint.dart';
 
 /// 设备发现(§7)：
 ///  - 向 UDP 广播地址(255.255.255.255:8772)发 `discover`，被控端单播回 `announce`。
@@ -33,6 +34,9 @@ class Discovery {
 
   RawDatagramSocket? _socket;
   final Map<String, AnnounceInfo> _devices = {};
+  // Local enrollment metadata, never accepted from a UDP packet. Keep it
+  // separate from AnnounceInfo so a refresh cannot overwrite a manual WSS dial.
+  final Map<String, ({int port, bool secure})> _pairings = {};
 
   /// 周期广播定时器：不再"绑完就干等",而是主动、反复探测(§7/§14.5)。
   Timer? _periodicTimer;
@@ -41,6 +45,30 @@ class Discovery {
   static const Duration discoverInterval = Duration(seconds: 5);
 
   List<AnnounceInfo> get devices => _devices.values.toList(growable: false);
+
+  /// The P2P compatibility hint names the player's own listener, never a
+  /// redirect or a Broker. Only use the port when both topology and host agree.
+  static int? _selfPort(String ip, String? hint) {
+    final host = normalizeRemoteHost(ip).toLowerCase();
+    final value = hint?.trim().toLowerCase() ?? '';
+    final split = value.lastIndexOf(':');
+    if (host.isEmpty || split <= 0) return null;
+    final advertised = value.substring(0, split);
+    if (advertised != host && advertised != '[$host]') return null;
+    final digits = value.substring(split + 1);
+    if (!RegExp(r'^[0-9]+$').hasMatch(digits)) return null;
+    final port = int.tryParse(digits);
+    return port != null && port >= 1 && port <= 65535 ? port : null;
+  }
+
+  ({int port, bool secure}) directEndpoint(AnnounceInfo info) {
+    final pair = _pairings[info.deviceId];
+    if (pair != null) return pair;
+    final port = info.topology?.toLowerCase() == 'p2p'
+        ? _selfPort(info.ip, info.brokerHint)
+        : null;
+    return (port: port ?? 8770, secure: false);
+  }
 
   /// 启动 UDP 监听并加载持久化清单。
   ///
@@ -183,26 +211,61 @@ class Discovery {
   /// 手动登记一台被控端(扫码/粘贴其 enroll `lmw://` URI，§15 反向)。
   /// 等价于一次成功的 UDP 发现：并入清单、持久化、通知 —— 随后 [WallState]
   /// 的拓扑评估会自动对其建立 p2p 直连。deviceId 为空时忽略。
-  void addManual(AnnounceInfo info) {
+  void addManual(AnnounceInfo info, {({int port, bool secure})? pairing}) {
     if (info.deviceId.isEmpty) return;
+    if (pairing != null) _pairings[info.deviceId] = pairing;
     _devices[info.deviceId] = info;
     _log('手动添加设备 ${info.deviceName}(${info.ip})');
     _persist();
     onDevices?.call(devices);
   }
 
+  /// Only a local pairing can associate a scanned address with an existing ID.
+  /// An announcement alone is not an enrollment. TLS is the setting being
+  /// edited, so it is intentionally not part of this lookup.
+  String? pairedId(String host, int port) {
+    final address = normalizeRemoteHost(host).toLowerCase();
+    if (address.isEmpty) return null;
+    final ids = _pairings.keys.where((id) => _pairings[id]?.port == port &&
+        normalizeRemoteHost(_devices[id]?.ip ?? '').toLowerCase() == address);
+    return ids.length == 1 ? ids.single : null;
+  }
+
+  /// Bind the local port and TLS choice to the verified ID, not its first IP.
+  /// Subsequent announcements can then replace the host without creating a
+  /// second peer, including after a controller restart. Do not re-enter the
+  /// coordinator's setPeers while it is processing the handshake.
+  bool identifyPairing(String placeholder, String id) {
+    if (id.isEmpty || id == placeholder) return false;
+    final info = _devices[placeholder];
+    final pairing = _pairings[placeholder];
+    if (info == null || pairing == null) return false;
+    _devices.remove(placeholder);
+    _pairings.remove(placeholder);
+    _pairings[id] = pairing;
+    _devices[id] = AnnounceInfo(deviceId: id, deviceName: info.deviceName, ip: info.ip);
+    _persist();
+    return true;
+  }
+
   /// Forget a device from the controller-side discovery cache. This does not
   /// uninstall or stop the player; a later UDP announce / QR scan may add it
   /// back intentionally.
-  Future<void> forget(String deviceId) async {
-    if (deviceId.isEmpty) return;
+  Future<void> forget(String deviceId) => forgetAll({deviceId});
+
+  /// Evict a real ID and all its enrollment aliases before publishing another
+  /// full snapshot. An intermediate snapshot would immediately redial an alias.
+  Future<void> forgetAll(Set<String> deviceIds) async {
     final before = _devices.length;
-    _devices.remove(deviceId);
-    if (_devices.length != before) {
-      _log('已从发现缓存移除设备 $deviceId');
-      await _persist();
-      onDevices?.call(devices);
+    for (final id in deviceIds) {
+      if (id.isEmpty) continue;
+      _pairings.remove(id);
+      _devices.remove(id);
     }
+    if (_devices.length == before) return;
+    _log('已从发现缓存移除设备 ${deviceIds.join(', ')}');
+    await _persist();
+    onDevices?.call(devices);
   }
 
   Future<void> _loadCached() async {
@@ -214,7 +277,16 @@ class Discovery {
       for (final e in list) {
         final m = (e as Map).cast<String, dynamic>();
         final info = AnnounceInfo.fromMap(m);
-        if (info.deviceId.isNotEmpty) _devices[info.deviceId] = info;
+        if (info.deviceId.isEmpty) continue;
+        _devices[info.deviceId] = info;
+        // Older enrollments stored a nondefault port only in the placeholder.
+        final legacyPlaceholder = info.topology == null && info.brokerHint == null &&
+            info.authMode == null;
+        final port = m['paired_port'] ??
+            (legacyPlaceholder ? _selfPort(info.ip, info.deviceId) : null);
+        if (port is int && port >= 1 && port <= 65535) {
+          _pairings[info.deviceId] = (port: port, secure: m['paired_wss'] == true);
+        }
       }
       _log('已载入缓存设备 ${_devices.length} 台');
       onDevices?.call(devices);
@@ -226,7 +298,14 @@ class Discovery {
   Future<void> _persist() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final list = _devices.values.map((e) => e.toMap()).toList();
+      final list = _devices.values.map((e) {
+        final pair = _pairings[e.deviceId];
+        return {
+          ...e.toMap(),
+          if (pair != null) 'paired_port': pair.port,
+          if (pair != null) 'paired_wss': pair.secure,
+        };
+      }).toList();
       await prefs.setString(_prefsKey, jsonEncode(list));
     } catch (e) {
       _log('持久化设备清单失败: $e');

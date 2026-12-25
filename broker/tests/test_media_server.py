@@ -38,7 +38,7 @@ async def _http(host, port, request: bytes, body: bytes = b""):
 @pytest.fixture
 def server():
     tmp = tempfile.mkdtemp(prefix="lmw_media_")
-    srv = media_mod.MediaServer(tmp, port=0, max_bytes=1024 * 1024)
+    srv = media_mod.MediaServer(tmp, port=0, bind_host="127.0.0.1", max_bytes=1024 * 1024)
     yield srv, tmp
 
 
@@ -106,7 +106,7 @@ def test_upload_token_required_but_download_open():
     data = b"signed apk bytes"
     sha = hashlib.sha256(data).hexdigest()
     tmp = tempfile.mkdtemp(prefix="lmw_media_token_")
-    srv = media_mod.MediaServer(tmp, port=0, max_bytes=1024 * 1024,
+    srv = media_mod.MediaServer(tmp, port=0, bind_host="127.0.0.1", max_bytes=1024 * 1024,
                                 upload_token="upload-secret")
 
     async def scenario(port):

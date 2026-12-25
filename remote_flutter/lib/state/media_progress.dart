@@ -360,6 +360,12 @@ class MediaProgressMachine {
   MediaProgress? progressFor(String deviceId, String itemId) =>
       _byDevice[deviceId]?[itemId];
 
+  // Rounding a mix of ready and verifying items can otherwise produce 100.
+  static int _meanPercent(int sum, int count, int complete) {
+    if (count == 0) return 0;
+    return complete == count ? 100 : math.min(99, (sum / count).round());
+  }
+
   /// Aggregate one device's active job across the items it is currently tracking
   /// for [generation]. Items from other generations are ignored. Returns null
   /// when the device has no items in that generation.
@@ -380,7 +386,7 @@ class MediaProgressMachine {
     return DeviceJobProgress(
       deviceId: deviceId,
       generation: generation,
-      percent: (sum / active.length).round(),
+      percent: _meanPercent(sum, active.length, ready),
       totalItems: active.length,
       readyItems: ready,
       hasError: err,
@@ -408,7 +414,7 @@ class MediaProgressMachine {
       if (job.hasError) errored++;
     }
     return (
-      percent: n == 0 ? 0 : (sum / n).round(),
+      percent: _meanPercent(sum, n, complete),
       completeDevices: complete,
       totalDevices: n,
       errorDevices: errored,

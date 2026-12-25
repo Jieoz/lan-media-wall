@@ -83,6 +83,17 @@ def test_pm_failure_is_reported_as_failure_not_success() -> None:
     assert "确认升级成功" not in report
 
 
+@pytest.mark.parametrize("detail", ["daemon_send path=update.apk", "unknown detail=timeout verify=unavailable", "late_success verified_version=42"])
+def test_install_stage_without_receipt_is_not_pm_failure(detail: str) -> None:
+    files = {"player.log": f"UPDATE_STAGE=pm_install {detail}\n"}
+    result = MODULE.analyze(files, QZX_PROFILE)
+    assert result["verdict"] == "inconclusive"
+    assert result["pm"]["decision"] == "unknown"
+    report = MODULE.human_report(result, QZX_PROFILE)
+    assert "观察到安装阶段" in report and "没有 PackageManager 回执" in report
+    assert "明确返回失败" not in report
+
+
 def test_report_is_chinese_and_lists_input_files() -> None:
     report = _human({"device.txt": "Success\n"})
     assert "device.txt" in report

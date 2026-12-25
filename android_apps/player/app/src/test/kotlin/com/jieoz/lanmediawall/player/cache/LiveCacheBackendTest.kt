@@ -73,6 +73,29 @@ class LiveCacheBackendTest {
         CacheCleanup.Request(id, "selected", itemIds = itemIds,
             expectedPushId = pushId)
 
+    @Test fun wallR5_appendDuringCleanupProtectsSamePushFile() {
+        val dl = downloader()
+        try {
+            val a = item("a"); val b = item("b")
+            val file = cacheFile(dl, b)
+            val view = FakeView(active = playlist("p", "push-1", listOf(a)))
+            val live = LiveCacheBackend(view, dl)
+            val interleaved = object : CacheCleanup.Backend by live {
+                override fun buildSnapshot(): CacheReferenceSnapshot {
+                    val before = live.buildSnapshot()
+                    // Append after the scan retains both playlist_id and push_id.
+                    view.active = playlist("p", "push-1", listOf(a, b))
+                    return before
+                }
+            }
+            val result = CacheCleanup(interleaved).run(commit("append", listOf("b")))
+            assertEquals("push-1", live.currentPushId())
+            assertTrue("newly active media was deleted", file.isFile)
+            assertEquals(file, dl.readyPath("b"))
+            assertTrue(result.deleted.isEmpty())
+        } finally { dl.stopAndAwait(2000) }
+    }
+
     @Test fun commit_deletes_unreferenced_and_prunes_index() {
         val dl = downloader()
         val a = item("a")

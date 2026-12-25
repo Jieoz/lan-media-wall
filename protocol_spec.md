@@ -1,9 +1,9 @@
-# LAN Media Wall — 通信协议规范 (Protocol Spec) v1.10.7
+# LAN Media Wall — 通信协议规范 (Protocol Spec) v1.19.17
 
 > 这是 broker / Windows 被控端 / Android 被控端 / Flutter 遥控端 **共同遵守的合同**。
-> 任何一端都不得擅自更改字段名或语义；如需扩展，只能新增 `type` 或在 `payload` 里加可选字段，并升 `v`。
+> 任何一端都不得擅自更改字段名或语义。兼容扩展可以新增 `type` 或在 `payload` 里加可选字段。
 >
-> 线协议主版本仍为 envelope 字段 `v:1`。本文档版本跟随产品 release，记录 v1.1–v1.10.7 的向后兼容扩展；任何破坏性字段语义变更才需要提升 envelope `v`。
+> 线协议主版本仍为 envelope 字段 `v:1`。本文档版本跟随产品 release；只有破坏兼容性的变更才提升 envelope `v`。
 
 ---
 
@@ -11,7 +11,7 @@
 
 ```
   遥控端(controller, Flutter)
-        │  WSS/WS  (只连 broker)
+        │  WSS/WS  (Broker 模式)
         ▼
   ┌─────────────┐   WSS/WS    ┌──────────────────────┐
   │   broker    │ ◄────────► │ 被控端 player (N≈30) │
@@ -19,7 +19,8 @@
   └─────────────┘            └──────────────────────┘
 ```
 
-- **broker**：中央协调者。维护设备注册表、分组(group)、playlist 下发、状态汇总、时钟同步基准、命令扇出。所有遥控端与被控端都只与 broker 建立 WebSocket 长连接，端到端不直连。
+- **Broker 模式**：遥控端和被控端分别连接 Broker，由它维护设备注册表、分组、节目单下发、状态汇总、时钟基准和命令转发。Broker 可以独立运行，也可以由 Windows 播放端兼任。
+- **P2P 模式**：遥控端直接连接各播放端的 WebSocket 服务，由遥控端协调起播（§14、§21.3）。发现记录不等于已建立控制连接。
 - **controller(遥控端)**：发命令、看设备墙。可多个同时在线。
 - **player(被控端)**：执行播放，周期上报状态。Windows(Python+mpv) 与 Android(Kotlin+Media3) 行为一致，仅内核不同。
 

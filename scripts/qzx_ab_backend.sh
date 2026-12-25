@@ -126,14 +126,15 @@ summarize_kernel() {
   if [ ! -s "$logf" ]; then printf '  %-12s (no player.log pulled)\n' "$kernel"; return; fi
   # last backend metrics line the app logged, plus decisive events.
   local ff prep stalls dropped errfirst
-  ff="$(grep -c 'first_frame rendered' "$logf" 2>/dev/null || echo 0)"
-  prep="$(grep -c 'prepared\|state READY' "$logf" 2>/dev/null || echo 0)"
-  stalls="$(grep -c 'buffering_start\|state BUFFERING' "$logf" 2>/dev/null || echo 0)"
-  dropped="$(grep -c 'dropped_frames' "$logf" 2>/dev/null || echo 0)"
+  # grep -c already prints zero when there are no matches (exit 1).
+  ff="$(grep -c 'first_frame rendered' "$logf")"
+  prep="$(grep -Ec 'prepared|state READY' "$logf")"
+  stalls="$(grep -Ec 'buffering_start|state BUFFERING' "$logf")"
+  dropped="$(grep -c 'dropped_frames' "$logf")"
   errfirst="$(grep -m1 'error ' "$logf" 2>/dev/null | cut -c1-80)"
   printf '  %-12s first_frames=%s prepares=%s buffering_events=%s dropped_lines=%s\n' \
     "$kernel" "$ff" "$prep" "$stalls" "$dropped"
-  [ -n "$errfirst" ] && printf '                 first_error: %s\n' "$errfirst"
+  if [ -n "$errfirst" ]; then printf '                 first_error: %s\n' "$errfirst"; fi
 }
 
 overall=0

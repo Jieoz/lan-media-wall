@@ -329,6 +329,11 @@ class Hub:
         return False
 
     async def _handle_text(self, conn: ClientConn, raw: str, t2: int) -> None:
+        # An old socket can still drain buffered frames after a new hello.
+        if conn.role == "player" and self.players.get(conn.ident) is not conn:
+            return
+        if conn.role == "controller" and self.controllers.get(conn.ident) is not conn:
+            return
         try:
             env = envelope.parse(raw)
         except envelope.MalformedEnvelope as exc:
@@ -482,6 +487,7 @@ class Hub:
             previous = self.players.get(device_id)
             if previous is not None:
                 previous.sync_session_id = None
+                previous.pending_thumb = None
                 self.sync.disconnect(device_id)
             self.players[device_id] = conn
             welcome = self.make_env("welcome", {
@@ -772,7 +778,7 @@ class Hub:
         to = self._player_address(env)
         if to is None:
             return
-        if env['type'] == 'stop':
+        if env['type'] in ('stop', 'next', 'prev'):
             self._cancel_target_sync(to)
         fwd = self.make_env(env["type"], env["payload"], to)
         await self.fanout_players(to, fwd)

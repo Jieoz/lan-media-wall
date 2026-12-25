@@ -255,7 +255,7 @@ class WallState extends ChangeNotifier {
   final Map<String, String> _idAlias = {};
 
   /// 当前 broker 接入目标（用于避免发现重复触发时反复重连）。
-  String _brokerTarget = '';
+  ({String host, int port, bool secure})? _brokerTarget;
 
   // ---- getters ----
   WallSnapshot get wall => _wall;
@@ -464,6 +464,9 @@ class WallState extends ChangeNotifier {
 
   LinkPhase? _currentPeerPhase(String id) {
     final phase = _linkPhase[id];
+    if (phase == LinkPhase.connected && _transportMigration.isMigrating(id)) {
+      return LinkPhase.connecting; // The old direct link can still send status.
+    }
     if (isP2p && phase == LinkPhase.connected &&
         (!_linksReady || !_p2p.connectedIds.contains(id))) return LinkPhase.discovered;
     return phase;
@@ -489,11 +492,12 @@ class WallState extends ChangeNotifier {
         ? overrideHost!.trim()
         : (isP2p ? '' : brokerHost);
     final port = isP2p ? 8770 : brokerPort;
+    final secure = !isP2p && brokerSecure;
     // open：纯进组，不含密钥。
     if (_authMode == AuthMode.open) {
       return PairUri(
         connHost: host, port: port, group: group,
-        mode: _authMode, keyMode: KeyMode.global, wss: brokerSecure,
+        mode: _authMode, keyMode: KeyMode.global, wss: secure,
       );
     }
     final invitee = inviteeId?.trim() ?? '';
@@ -504,14 +508,14 @@ class WallState extends ChangeNotifier {
         connHost: host, port: port, group: group,
         mode: _authMode, keyMode: KeyMode.derived,
         dk: deriveDeviceKeyHex(psk, identity), id: identity,
-        wss: brokerSecure,
+        wss: secure,
       );
     }
     // 其余（global，或 derived 但未指定受邀端 id）→ 携带全局 PSK（兼容回退）。
     return PairUri(
       connHost: host, port: port, group: group,
       mode: _authMode, keyMode: KeyMode.global,
-      psk: psk, wss: brokerSecure,
+      psk: psk, wss: secure,
     );
   }
 
@@ -526,19 +530,22 @@ class WallState extends ChangeNotifier {
   /// 返回解析出的设备名(用于 UI 提示)；URI 非法或缺 host 时返回 null。
   String? addDeviceFromPairUri(String raw) {
     final uri = PairUri.tryParse(raw);
-    if (uri == null || uri.connHost.isEmpty) return null;
-    // enroll URI 的 `id` 即被控端 device_id；缺失时用 host:port 兜底成稳定键。
+    if (uri == null || uri.connHost.isEmpty || uri.port < 1 || uri.port > 65535) {
+      return null;
+    }
+    // Re-enrollment must update the same verified record, including WS→WSS.
+    // A host that has since moved to another device needs a fresh handshake.
+    final placeholder = '${uri.connHost}:${uri.port}';
     final deviceId = (uri.id != null && uri.id!.isNotEmpty)
         ? uri.id!
-        : '${uri.connHost}:${uri.port}';
-    _forgottenDevices.remove(deviceId);
+        : _discovery.pairedId(uri.connHost, uri.port) ?? placeholder;
+    if (deviceId == placeholder) _idAlias.remove(placeholder);
     final name =
         (uri.name != null && uri.name!.isNotEmpty) ? uri.name! : deviceId;
-    _discovery.addManual(AnnounceInfo(
-      deviceId: deviceId,
-      deviceName: name,
-      ip: uri.connHost,
-    ));
+    _discovery.addManual(
+      AnnounceInfo(deviceId: deviceId, deviceName: name, ip: uri.connHost),
+      pairing: (port: uri.port, secure: uri.wss),
+    );
     return name;
   }
 
@@ -786,7 +793,7 @@ class WallState extends ChangeNotifier {
 
   void _enterBroker(String host, int port, bool secure) {
     final wasP2p = isP2p;
-    final target = '$host:$port:$secure';
+    final target = (host: normalizeRemoteHost(host), port: port, secure: secure);
     if (!wasP2p && target == _brokerTarget && _broker.wantsConnection) {
       notifyListeners();
       return;
@@ -811,7 +818,7 @@ class WallState extends ChangeNotifier {
     _topology = Topology.p2p;
     if (wasBroker) {
       _broker.disconnect();
-      _brokerTarget = '';
+      _brokerTarget = null;
     }
     // p2p 下遥控端是协调端：auth_mode 由本端 PSK 决定（有则 required，无则 open，§13/§14.3）。
     _authMode = psk.isEmpty ? AuthMode.open : AuthMode.required;
@@ -820,17 +827,31 @@ class WallState extends ChangeNotifier {
     // 泄露隔离）；无 PSK（open）→ key_mode 无意义，留 global。随 hello 声明给各 player。
     _keyMode = psk.isEmpty ? KeyMode.global : KeyMode.derived;
     _codec.keyMode = _keyMode;
-    _p2p.setPeers([
-      for (final a in _discovered)
-        if (a.ip.isNotEmpty)
-          P2pPeer(
-            deviceId: a.deviceId,
-            host: a.ip,
-            port: 8770,
-            deviceName: a.deviceName,
-            secure: brokerSecure,
-          ),
-    ]);
+    // A current real-ID announcement owns the address. Pairing overrides only
+    // port and TLS. Never dial both the provisional and verified identity.
+    final records = <String, AnnounceInfo>{};
+    for (final a in _discovered) {
+      if (a.ip.isEmpty) continue;
+      final id = _resolveId(a.deviceId);
+      final previous = records[id];
+      if (previous == null || (a.deviceId == id &&
+          (previous.deviceId != id || a.topology?.toLowerCase() == 'p2p'))) {
+        records[id] = a;
+      }
+    }
+    final peers = <P2pPeer>[];
+    for (final entry in records.entries) {
+      final a = entry.value;
+      final endpoint = _discovery.directEndpoint(a);
+      peers.add(P2pPeer(
+        deviceId: entry.key,
+        host: a.ip,
+        port: endpoint.port,
+        deviceName: a.deviceName,
+        secure: endpoint.secure,
+      ));
+    }
+    _p2p.setPeers(peers);
     notifyListeners();
   }
 
@@ -843,27 +864,28 @@ class WallState extends ChangeNotifier {
   Future<void> forgetDevice(String deviceId) async {
     if (deviceId.isEmpty) return;
     final resolved = _resolveId(deviceId);
-    _forgottenDevices
-      ..add(deviceId)
-      ..add(resolved);
-    await _discovery.forget(deviceId);
-    if (resolved != deviceId) await _discovery.forget(resolved);
-    _discovered.removeWhere((a) => a.deviceId == deviceId || a.deviceId == resolved || _resolveId(a.deviceId) == resolved);
-    _idAlias.removeWhere((k, v) => k == deviceId || k == resolved || v == deviceId || v == resolved);
-    _linkPhase.remove(deviceId);
-    _linkPhase.remove(resolved);
-    _linkError.remove(deviceId);
-    _linkError.remove(resolved);
-    _dropThumb(deviceId);
-    _dropThumb(resolved);
-    _p2p.forgetDevice(deviceId);
-    if (resolved != deviceId) _p2p.forgetDevice(resolved);
-    _progress.forgetDevice(deviceId);
-    if (resolved != deviceId) _progress.forgetDevice(resolved);
-    _pushGeneration.remove(deviceId);
-    _pushGeneration.remove(resolved);
-    _jobPushId.remove(deviceId);
-    _jobPushId.remove(resolved);
+    final ids = {
+      resolved,
+      deviceId,
+      for (final alias in _idAlias.entries)
+        if (alias.value == resolved) alias.key,
+    };
+    _forgottenDevices.addAll(ids);
+    _discovered.removeWhere((a) => ids.contains(a.deviceId));
+    for (final id in ids) {
+      _idAlias.remove(id);
+      _linkPhase.remove(id);
+      _linkError.remove(id);
+      _dropThumb(id);
+      _transportMigration.close(id);
+      _brokerMigrationRevision.remove(id);
+      _progress.forgetDevice(id);
+      _pushGeneration.remove(id);
+      _jobPushId.remove(id);
+      _p2p.forgetDevice(id);
+    }
+    await _discovery.forgetAll(ids);
+    if (_disposed) return;
     _pushLog('已从控制端移除设备 $resolved');
     _evaluateTopology();
     notifyListeners();
@@ -875,7 +897,7 @@ class WallState extends ChangeNotifier {
       _p2p.setPeers(const []);
     } else {
       _broker.disconnect();
-      _brokerTarget = '';
+      _brokerTarget = null;
     }
     _evaluateTopology();
   }
@@ -893,6 +915,12 @@ class WallState extends ChangeNotifier {
 
   void _resetSnapshotOwnership() {
     _snapshotGeneration++;
+    // A disconnected Broker cannot send per-player offline snapshots. Freeze
+    // this generation just as _onWall does, leaving completed items intact.
+    final now = _nowMs();
+    for (final job in _pushGeneration.entries) {
+      _progress.interruptDevice(job.key, job.value, now: now);
+    }
     _wall = WallSnapshot(serverTime: _wall.serverTime, groups: _wall.groups,
         devices: _wall.devices.map((d) => d.copyWith(online: false)).toList());
     _linkPhase.clear();
@@ -905,13 +933,13 @@ class WallState extends ChangeNotifier {
     _wall = snap;
     final now = DateTime.now().millisecondsSinceEpoch;
     for (final device in snap.devices) {
-      // A device that re-registered with the Broker under transport_mode=broker has
-      // provably finished migrating, so its own readback settles the window. The
-      // broker path otherwise has NO closing signal (the peer-link callback only
-      // fires for p2p), which would strand a healthy device at "连接中" for 45s.
-      if (device.online &&
-          device.configSnapshot?.transportMode == 'broker' &&
-          _transportMigration.isMigrating(device.deviceId)) {
+      // Phase-one status already describes the desired endpoint, but arrives
+      // over the old route. Only the target Broker's own wall can settle it.
+      final migration = _transportMigration.pendingFor(device.deviceId);
+      final target = migration?.broker;
+      final revision = migration?.appliedRevision;
+      if (target != null && revision != null &&
+          _onlineAtBroker(device, target, revision)) {
         _transportMigration.close(device.deviceId);
       }
       final thumbItem = _thumbItem[device.deviceId];
@@ -1252,25 +1280,31 @@ class WallState extends ChangeNotifier {
     if (deviceId.isEmpty) return;
     _configPatchResults[deviceId] = Map<String, dynamic>.from(payload);
     final requestId = payload['request_id']?.toString() ?? '';
-    if (requestId.isNotEmpty) {
-      final pending = _pendingConfigResults.remove(requestId);
-      if (pending != null && !pending.isCompleted) {
-        pending.complete(Map<String, dynamic>.from(payload));
-      }
-    }
+    _onTransportResult(deviceId, requestId, payload);
     final ok = payload['ok'] == true;
     final conflict = payload['conflict'] == true;
-    // A rejected/conflicting transport change means the Player never migrated, so
-    // its current reachability is whatever it already was — reopen the wall to the
-    // Broker's view immediately instead of showing a phantom 45s "连接中".
-    // (A successful broker migration is settled by the status snapshot below; a
-    // successful p2p migration is settled by the peer-link callback.)
-    if (!ok) {
-      _transportMigration.close(deviceId);
-    }
     _pushLog('[$deviceId] config_patch_result ${ok ? 'applied' : conflict ? 'conflict' : 'rejected'} '
         'rev=${payload['revision'] ?? '?'}');
     notifyListeners();
+  }
+
+  void _onTransportResult(String deviceId, String requestId, Map<String, dynamic> payload) {
+    // Ordinary settings and transport changes share config_patch_result.
+    // A stale, cross-device or unrelated reply owns neither window nor waiter.
+    final migration = _transportMigration.pendingFor(deviceId);
+    if (migration == null || requestId.isEmpty || migration.requestId != requestId ||
+        migration.appliedRevision != null || payload['ok'] is! bool) return;
+    final ok = payload['ok'] == true;
+    if (!ok) {
+      _transportMigration.close(deviceId);
+    } else {
+      final revision = payload['revision'];
+      if (revision is int) migration.acknowledge(revision);
+    }
+    final pending = _pendingConfigResults.remove(requestId);
+    if (pending != null && !pending.isCompleted) {
+      pending.complete(Map<String, dynamic>.from(payload));
+    }
   }
 
   int _nowMs() => DateTime.now().millisecondsSinceEpoch;
@@ -1348,9 +1382,12 @@ class WallState extends ChangeNotifier {
       PeerLinkState.connected => LinkPhase.connected,
       PeerLinkState.failed => LinkPhase.failed,
     };
-    // A real link observation supersedes the migration window: from here the
-    // locally observed phase is authoritative again.
-    if (state != PeerLinkState.connecting) {
+    // A final status or disconnect on the old P2P link is not proof of a
+    // Broker migration. Only a verified direct session settles a P2P restore.
+    final migration = _transportMigration.pendingFor(deviceId);
+    if (isP2p && state == PeerLinkState.connected && migration != null &&
+        migration.broker == null && migration.appliedRevision != null &&
+        _p2p.connectedIds.contains(deviceId)) {
       _transportMigration.close(deviceId);
     }
     if (reason != null && reason.isNotEmpty) {
@@ -1367,7 +1404,14 @@ class WallState extends ChangeNotifier {
   /// 盒子只剩一张卡（修「设备墙双卡」）。
   void _onPeerIdentified(String placeholderId, String realId) {
     if (placeholderId == realId) return;
+    // A new manual enrollment may have had no real ID until this handshake.
+    _forgottenDevices.remove(realId);
     _idAlias[placeholderId] = realId;
+    if (_discovery.identifyPairing(placeholderId, realId)) {
+      _discovered
+        ..clear()
+        ..addAll(_discovery.devices);
+    }
     // 迁移相位：占位卡此前记录的 connecting/connected 归到真实 id（真实 id 尚无相位
     // 时才迁，避免覆盖已由真实 id 上报的更新状态）。
     final phase = _linkPhase.remove(placeholderId);
@@ -1388,7 +1432,7 @@ class WallState extends ChangeNotifier {
   /// 端点自动填充的最弱候选（见 [suggestBrokerEndpoint]）。
   String? brokerHintFor(String deviceId) {
     for (final a in _discovered) {
-      if (_resolveId(a.deviceId) != deviceId) continue;
+      if (_resolveId(a.deviceId) != deviceId || a.brokerEndpoint == null) continue;
       final hint = a.brokerHint;
       if (hint != null && hint.trim().isNotEmpty) return hint.trim();
     }
@@ -1396,6 +1440,12 @@ class WallState extends ChangeNotifier {
   }
 
   void _onDiscovered(List<AnnounceInfo> list) {
+    if (_disposed) return;
+    // Forget removes all cached keys together. Only a new announcement or
+    // explicit enrollment can put one back; Broker snapshots alone cannot.
+    for (final a in list) {
+      _forgottenDevices.remove(a.deviceId);
+    }
     _discovered
       ..clear()
       ..addAll(list);
@@ -1431,6 +1481,11 @@ class WallState extends ChangeNotifier {
         (deviceId == null || deviceId.isEmpty || payload['device_id'] != deviceId)) {
       throw ArgumentError('设备配置必须使用与 payload 一致的单播目标');
     }
+    // Only the fleet OTA action explicitly addresses all players. An empty
+    // (rather than absent) selection still goes through _to's validation.
+    final to = type == 'update_app' && deviceId == null && groupId == null
+        ? 'all'
+        : _to(groupId: groupId, deviceId: deviceId);
     // Transport links are allocated in init(). A command issued before init()
     // (or after dispose released them) cannot possibly be delivered — fail with
     // a clean StateError like the other undeliverable paths below, rather than
@@ -1438,10 +1493,8 @@ class WallState extends ChangeNotifier {
     // Critically this happens BEFORE any generation/progress mutation, so a
     // failed delivery never leaves a ghost push generation behind.
     if (!_linksReady) {
-      throw StateError('链路未就绪（init 未完成或已析构），命令未投递（目标: '
-          '${_to(groupId: groupId, deviceId: deviceId)}）');
+      throw StateError('链路未就绪（init 未完成或已析构），命令未投递（目标: $to）');
     }
-    final to = _to(groupId: groupId, deviceId: deviceId);
     if (isP2p) {
       final delivered = _p2p.sendTargets(type, to: to, payload: payload);
       if (delivered.isEmpty) {
@@ -1871,6 +1924,12 @@ class WallState extends ChangeNotifier {
     }
   }
 
+  /// Preflight replace-and-play before its first write. Cache-only and mixed
+  /// groups still distribute the playlist to all online members.
+  bool hasOnlineVisualTarget(String groupId) =>
+      _linksReady && connected && groupId.trim().isNotEmpty &&
+      _onlineTargets(groupId, visualOnly: true).isNotEmpty;
+
   Set<String> _onlineTargets(String groupId, {String? deviceId, bool visualOnly = false}) {
     final to = _to(groupId: groupId, deviceId: deviceId);
     if (!_linksReady) throw StateError('链路未就绪');
@@ -2085,14 +2144,33 @@ class WallState extends ChangeNotifier {
       throw ArgumentError('broker 模式必须带非空 broker_host');
     }
     final requestId = 'transport-${DateTime.now().millisecondsSinceEpoch}-${++_nextConfigRequest}';
-    _transportMigration.open(deviceId);
-    _send('transport_configure', Commands.transportConfigure(
+    final previous = deviceById(deviceId)?.configSnapshot;
+    _transportMigration.open(deviceId,
+      requestId: requestId,
+      previousRevision: previous?.revision ?? -1,
+      broker: BrokerTarget(
+        host: normalizeRemoteHost(brokerHost),
+        port: brokerPort ?? previous?.brokerPort ?? 8770,
+        secure: useWss ?? previous?.useWss ?? false,
+      ),
+    );
+    _sendTransport(deviceId, Commands.transportConfigure(
       deviceId: deviceId, brokerHost: brokerHost, brokerPort: brokerPort,
       useWss: useWss,
       transportMode: transportMode,
       requestId: requestId,
-    ), deviceId: deviceId);
+    ));
     return requestId;
+  }
+
+  void _sendTransport(String deviceId, Map<String, dynamic> payload) {
+    try {
+      _send('transport_configure', payload, deviceId: deviceId);
+    } catch (_) {
+      _transportMigration.close(deviceId);
+      rethrow;
+    }
+    notifyListeners();
   }
 
   Future<void> _clearTransportAndWait(String deviceId) async {
@@ -2101,14 +2179,15 @@ class WallState extends ChangeNotifier {
         'transport-${DateTime.now().millisecondsSinceEpoch}-${++_nextConfigRequest}';
     final completer = Completer<Map<String, dynamic>>();
     _pendingConfigResults[requestId] = completer;
-    _transportMigration.open(deviceId);
+    _transportMigration.open(deviceId,
+        requestId: requestId, previousRevision: previousRevision);
     try {
-      _send('transport_configure', Commands.transportConfigure(
+      _sendTransport(deviceId, Commands.transportConfigure(
         deviceId: deviceId,
         brokerHost: '',
         transportMode: 'p2p',
         requestId: requestId,
-      ), deviceId: deviceId);
+      ));
       final result =
           await completer.future.timeout(const Duration(seconds: 8));
       if (result['ok'] != true) {
@@ -2208,9 +2287,10 @@ class WallState extends ChangeNotifier {
         'transport-${DateTime.now().millisecondsSinceEpoch}-${++_nextConfigRequest}';
     final completer = Completer<Map<String, dynamic>>();
     _pendingConfigResults[requestId] = completer;
-    _transportMigration.open(deviceId);
+    _transportMigration.open(deviceId,
+        requestId: requestId, previousRevision: previousRevision, broker: target);
     try {
-      _send('transport_configure', Commands.transportConfigure(
+      _sendTransport(deviceId, Commands.transportConfigure(
         deviceId: deviceId,
         brokerHost: target.host,
         transportMode: 'broker',
@@ -2218,7 +2298,7 @@ class WallState extends ChangeNotifier {
         useWss: target.secure,
         requestId: requestId,
         rollbackTimeoutMs: 30000,
-      ), deviceId: deviceId);
+      ));
       final result =
           await completer.future.timeout(const Duration(seconds: 8));
       if (result['ok'] != true) {
@@ -2246,13 +2326,7 @@ class WallState extends ChangeNotifier {
       final deadline = DateTime.now().add(const Duration(seconds: 8));
       while (DateTime.now().isBefore(deadline)) {
         final snapshot = deviceById(deviceId)?.configSnapshot;
-        if (snapshot != null &&
-            snapshot.revision == appliedRevision &&
-            snapshot.transportMode == 'broker' &&
-            normalizeRemoteHost(snapshot.brokerHost ?? '') ==
-                normalizeRemoteHost(target.host) &&
-            snapshot.brokerPort == target.port &&
-            snapshot.useWss == target.secure) {
+        if (_echoesBroker(snapshot, target, appliedRevision)) {
           _brokerMigrationRevision[deviceId] = appliedRevision;
           return;
         }
@@ -2270,18 +2344,21 @@ class WallState extends ChangeNotifier {
     await socket.close(WebSocketStatus.normalClosure, 'preflight');
   }
 
+  bool _echoesBroker(ConfigSnapshot? snapshot, BrokerTarget target, int revision) =>
+      snapshot != null && snapshot.revision == revision &&
+      snapshot.transportMode == 'broker' &&
+      normalizeRemoteHost(snapshot.brokerHost ?? '') == normalizeRemoteHost(target.host) &&
+      snapshot.brokerPort == target.port && snapshot.useWss == target.secure;
+
+  bool _onlineAtBroker(DeviceStatus device, BrokerTarget target, int revision) =>
+      !isP2p && _conn == ConnState.connected && device.online &&
+      _brokerTarget == (host: normalizeRemoteHost(target.host), port: target.port, secure: target.secure) &&
+      _echoesBroker(device.configSnapshot, target, revision);
+
   bool _deviceConnectedToBroker(String deviceId, BrokerTarget target) {
     final device = deviceById(deviceId);
-    final snapshot = device?.configSnapshot;
-    final expectedRevision = _brokerMigrationRevision[deviceId];
-    if (device == null || !device.online || snapshot == null ||
-        expectedRevision == null) return false;
-    return normalizeRemoteHost(snapshot.brokerHost ?? '') ==
-            normalizeRemoteHost(target.host) &&
-        snapshot.brokerPort == target.port &&
-        snapshot.useWss == target.secure &&
-        snapshot.transportMode == 'broker' &&
-        snapshot.revision == expectedRevision;
+    final revision = _brokerMigrationRevision[deviceId];
+    return device != null && revision != null && _onlineAtBroker(device, target, revision);
   }
 
   /// Transactionally move selected Players from live P2P links to one Broker.
@@ -2455,13 +2532,8 @@ class WallState extends ChangeNotifier {
     }
     final completer = Completer<String>();
     _pendingDebugSnapshot[key] = completer;
-    _send(
-      'debug_snapshot',
-      const {},
-      groupId: groupId,
-      deviceId: deviceId,
-    );
     try {
+      _send('debug_snapshot', const {}, groupId: groupId, deviceId: deviceId);
       return await completer.future.timeout(const Duration(seconds: 10));
     } finally {
       // 无论完成还是超时，都从 map 里摘掉，避免泄漏。
@@ -2484,13 +2556,8 @@ class WallState extends ChangeNotifier {
     }
     final completer = Completer<File>();
     _pendingLogDownload[key] = completer;
-    _send(
-      'download_logs',
-      const {},
-      groupId: groupId,
-      deviceId: deviceId,
-    );
     try {
+      _send('download_logs', const {}, groupId: groupId, deviceId: deviceId);
       return await completer.future.timeout(const Duration(seconds: 30));
     } finally {
       if (identical(_pendingLogDownload[key], completer)) {

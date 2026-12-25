@@ -100,6 +100,7 @@ class _Preparation:
     path: Optional[str] = None
     controller: Any = None
     consumed: bool = False
+    barrier: bool = False
 
 
 class Player:
@@ -518,6 +519,7 @@ class Player:
             "music_history_depth": self.music_queue.history_depth,
             "music_play_count": self.music_play_count,
             "current": current,
+            "active_playlist": self.playlist,
             "playlist_id": self.playlist.get("playlist_id") if self.playlist else None,
             # Per-replace identity; playlist_id itself may be reused.
             "push_id": self.playlist.get("push_id") if self.playlist else None,
@@ -1111,9 +1113,14 @@ class Player:
             await owner.send("ready", reply)
             return
         self._pending_prepare = None
+        direct_owner = self._direct_owner
         self._cancel_session_tasks()
         self._play_at_blocked = False
-        prep = _Preparation(owner, session, start_index, seek_ms)
+        # Only the link that received the independent list may start it directly
+        # after the barrier. Never acquire this right through a reconnect.
+        if direct_owner is owner and pl.get('sync') is False:
+            self._direct_owner = owner
+        prep = _Preparation(owner, session, start_index, seek_ms, barrier=prefetch_barrier)
         self._preparation = prep
         with self._cache_generation_lock:
             self.playlist = pl
@@ -1190,12 +1197,17 @@ class Player:
             return
         prep = self._preparation
         direct = payload.get('direct') is True
-        if direct and (prep is not None or 'prepare_id' in payload or
+        if direct and ('prepare_id' in payload or
                        not isinstance(session, str) or not session.strip() or
                        self._direct_owner is None or self._direct_owner is not self.ws or
                        env.get('from') != 'broker' or env.get('to') != f'player:{self.device_id}' or
                        payload.get('group_id') != self.group_id):
             return
+        if direct and prep is not None:
+            if (not prep.consumed or prep.owner is not self.ws or
+                    self._play_task is None or not self._play_task.done()):
+                return
+            prep = None
         if prep is not None:
             if (prep.owner is not self.ws or prep.consumed or prep.path is None
                     or prep.controller is not self.mpv or prep.path != str(path)
@@ -1203,6 +1215,8 @@ class Player:
                     or prep.session_id != session):
                 return
             prep.consumed = True
+            if session:
+                self._direct_sessions.seen(session)
         else:
             # A session ID alone never authorizes an unprepared start. Keep
             # sessionless legacy play_at on independent playlists only.
@@ -1210,6 +1224,8 @@ class Player:
                 return
             if direct and self._direct_sessions.seen(session):
                 return
+            if direct:
+                self._preparation = None
             if path is None:
                 path = item.get('url')
         if path is None:
@@ -1345,7 +1361,7 @@ class Player:
                 snap = await self._mpv("snapshot") or {}
                 if int(snap.get("duration_ms") or 0) > 0:
                     duration_ms = int(snap["duration_ms"])
-                if snap.get("pause") or snap.get("position_ms") is None:
+                if snap.get("paused", snap.get("pause")) or snap.get("position_ms") is None:
                     continue
                 decision = loop_boundary_sync.decide(
                     play_at_master_ms=epoch["play_at"],
@@ -1407,6 +1423,10 @@ class Player:
     async def _h_resume(self, payload, env) -> None:
         if not self._targets_me(payload):
             return
+        prep = self._preparation
+        if prep is not None and prep.barrier and (
+                not prep.consumed or (self._play_task and not self._play_task.done())):
+            return  # A generic resume must not unpause a decoder ahead of play_at.
         self._cancel_pending_start()
         play_at = payload.get("play_at")
         if play_at:
@@ -1616,9 +1636,12 @@ class Player:
             mode = self.runtime_mode.current
             generation = self.mode_generation
             visual_generation = self._visual_generation
+            # Manual track changes do not change the runtime mode generation.
+            music_play_count = self.music_play_count
             snap = await self._mpv("snapshot") or {}
             if (self.play_state != "playing" or self.runtime_mode.current is not mode
                     or generation != self.mode_generation
+                    or (mode is PlaybackMode.MUSIC and music_play_count != self.music_play_count)
                     or (mode is PlaybackMode.VISUAL and visual_generation != self._visual_generation)):
                 seen_eof = False
                 continue

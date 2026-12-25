@@ -1002,6 +1002,48 @@ def test_broker_welcome_restores_authoritative_group_before_direct_play(player):
     asyncio.run(asyncio.wait_for(scenario(), 3))
 
 
+def test_independent_barrier_then_direct_uses_fresh_session_only(player):
+    async def scenario():
+        p = player()
+        job = await _visual(p, 'video', 'video', sync=False)
+        env = {'from': 'broker', 'to': f'player:{p.device_id}'}
+        start = dict(job, group_id=p.group_id, sync_session_id='B', play_at=1)
+        await p._on_message('prepare', dict(start, prepare_id='B', prefetch=True), env)
+        assert _ready(p) == [True]
+        await p._on_message('play_at', start, env)
+        await p._play_task
+        assert p.index == 0 and p.play_state == 'playing'
+        p.mpv.reset_mock()
+        direct = dict(start, direct=True, start_index=1)
+        await p._on_message('play_at', direct, env)
+        assert p.index == 0 and not p.mpv.mock_calls
+        fresh = dict(direct, sync_session_id='D')
+        await p._on_message('play_at', fresh, env)
+        await p._play_task
+        assert p.index == 1 and p.play_state == 'playing'
+        await p._on_message('play_at', fresh, env)
+        await p._play_task
+        p.mpv.set_pause.assert_called_once_with(False)
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+def test_independent_barrier_ignores_resume_before_play_at(player):
+    async def scenario():
+        p = player()
+        job = await _visual(p, 'video', sync=False)
+        start = dict(job, group_id=p.group_id, sync_session_id='B', play_at=1)
+        await p._on_message('prepare', dict(start, prepare_id='B', prefetch=True), {})
+        assert _ready(p) == [True]
+        p.mpv.reset_mock()
+        await p._on_message('resume', {'group_id': p.group_id}, {})
+        p.mpv.set_pause.assert_not_called()
+        await p._on_message('play_at', start, {})
+        await p._play_task
+        assert p.play_state == 'playing'
+        p.mpv.set_pause.assert_called_once_with(False)
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
 def test_independent_broker_direct_start_once(player):
     async def scenario():
         p = player()

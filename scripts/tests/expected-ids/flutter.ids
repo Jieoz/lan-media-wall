@@ -126,6 +126,28 @@ test/controller_audit_regression_test.dart::C05 stop during pending start leaves
 test/controller_audit_regression_test.dart::C07 delete group sends assign and waits for remote status
 test/controller_audit_regression_test.dart::C08 repeated discovery does not reset failure budget or backoff
 test/controller_media_token_regression_test.dart::C09 non-loopback HTTP upload must reject token before any request
+test/controller_r5_test.dart::F01 fleet OTA has an explicit Broker player scope
+test/controller_r5_test.dart::F02 group load cannot redirect a replace to the former group
+test/controller_r5_test.dart::F03 device readback cannot redirect group playback to the former group
+test/controller_r5_test.dart::F04 offline device selection cannot silently widen append to siblings
+test/controller_r5_test.dart::F05 replace and play preflights the last visual member before writing
+test/controller_r5_test.dart::F06 audio master selection follows the newly selected group
+test/controller_r5_test.dart::F07 device progress cannot round up to 100 before the last ready
+test/controller_r5_test.dart::F08 batch progress cannot round up to 100 before the last device
+test/controller_r5_test.dart::F09 Broker disconnect interrupts in-flight progress before a late ready
+test/controller_r5_test.dart::F10 stale Broker snapshot cannot acknowledge a pending endpoint change
+test/controller_r5_test.dart::F11 unrelated patch failure cannot settle a transport request
+test/controller_r5_test.dart::F12 migration needs a single poll with all players online together
+test/controller_r5_test.dart::F13 automatic P2P does not inherit the old Broker WSS setting
+test/controller_r5_test.dart::F14 direct discovery uses the Windows player advertised listener port
+test/controller_r5_test.dart::F15 manual pairing dials and identifies the specified nondefault port
+test/controller_r5_test.dart::F16 a fresh announcement restores a forgotten player to the visible wall
+test/controller_r5_test.dart::F17 forgetting a rebound player clears the original discovery key
+test/controller_r5_test.dart::F18 retrying an undelivered debug request emits no orphan error
+test/controller_r5_test.dart::F19 retrying an undelivered log request emits no orphan error
+test/controller_r5_test.dart::F20 saving after successful P2P restore cannot switch back to Broker
+test/controller_r5_test.dart::F21 restored manual peer follows its new address without losing WSS or port
+test/controller_r5_test.dart::F22 pairing a verified address again updates its transport in place
 test/controller_scope_test.dart::P2P cache replies must come from the addressed live player
 test/controller_scope_test.dart::P2P removal clears raw online only for the removed player
 test/controller_scope_test.dart::P2P unicast cannot use stale job on a verified but offline player
@@ -174,6 +196,9 @@ test/controller_scope_test.dart::dry-run deletion requires the exact observed ge
 test/controller_scope_test.dart::group ignores offline old job, barrier=false
 test/controller_scope_test.dart::group ignores offline old job, barrier=true
 test/controller_scope_test.dart::malformed dry_run cannot settle an actual deletion
+test/controller_scope_test.dart::restore picker checks the latest wall again after confirmation
+test/controller_scope_test.dart::restore picker drops a selection when its player goes offline
+test/controller_scope_test.dart::restore picker explains excluded players without allowing selection
 test/controller_scope_test.dart::retry replays confirmed IDs and generation, prior dry run=false
 test/controller_scope_test.dart::retry replays confirmed IDs and generation, prior dry run=true
 test/controller_scope_test.dart::save and reconnect redials the same broker once and retires old wall

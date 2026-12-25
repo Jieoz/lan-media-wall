@@ -123,6 +123,7 @@ class Downloader(
 
     /** Absolute paths that back the current playlist — NEVER evicted (§11). */
     @Volatile private var protectedPaths: Set<String> = emptySet()
+    private val protectionLock = Any()
 
     /**
      * §6.5 SHA 复算备忘录。键是**文件身份**(绝对路径 + 长度 + mtime),值是已校验通过
@@ -215,7 +216,12 @@ class Downloader(
     }
 
     fun cacheStatus(): Map<String, String> =
-        entries.mapValues { it.value.statusValue() }
+        entries.mapValues { (id, entry) ->
+            val status = entry.statusValue()
+            // Cache storage can be reclaimed independently of our in-memory index.
+            // Use the same cheap path check as playback; never hash on a heartbeat.
+            if (status == "ready" && readyPath(id) == null) "error:missing-file" else status
+        }
 
     fun isReady(itemId: String): Boolean = readyPath(itemId) != null
 
@@ -271,7 +277,7 @@ class Downloader(
                 return false
             }
         }
-        return try { path.exists() && path.delete() && !path.exists() } catch (_: Exception) { false }
+        return try { path.exists() && deleteUnprotected(path) && !path.exists() } catch (_: Exception) { false }
     }
 
     /**
@@ -459,7 +465,7 @@ class Downloader(
         for (path in orphans) {
             val f = File(path)
             val len = f.length()
-            if (ownsPath(f) && f.delete()) {
+            if (ownsPath(f) && deleteUnprotected(f)) {
                 deleted++
                 freed += len
                 val it = entries.entries.iterator()
@@ -481,9 +487,15 @@ class Downloader(
      * [protectedFiles] are absolute paths backing the current playlist that
      * must never be evicted. Called by the service on playlist/prepare changes.
      */
-    fun configureQuota(maxBytes: Long, protectedFiles: Set<String>) {
+    fun configureQuota(maxBytes: Long, protectedFiles: Set<String>) = synchronized(protectionLock) {
         quotaMaxBytes = maxBytes
         protectedPaths = protectedFiles
+    }
+
+    // A scan may predate an append or music replacement. Serialize only the
+    // final physical-path check and unlink with protection publication.
+    private fun deleteUnprotected(file: File): Boolean = synchronized(protectionLock) {
+        file.absolutePath !in protectedPaths && file.delete()
     }
 
     /** Mark a file as just-used so LRU eviction keeps it (updates mtime). */
@@ -533,7 +545,7 @@ class Downloader(
         var deleted = 0
         for (path in plan.evict) {
             val f = File(path)
-            if (ownsPath(f) && f.delete()) {
+            if (ownsPath(f) && deleteUnprotected(f)) {
                 deleted++
                 // drop any cache entry pointing at the deleted file so a later
                 // prepare re-fetches it instead of trusting a dead path.

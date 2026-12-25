@@ -29,6 +29,7 @@ def _valid_qzx_zip() -> bytes:
         archive.writestr("OTA检测.bat", bat.encode("utf-8"))
         archive.writestr("android_ota/android_ota_diag.exe", b"MZ" + b"\x00" * 64)
         archive.writestr("android_ota/android_ota_diag.py", b"# source\n")
+        archive.writestr("qzx_control_plane_diag.sh", b"#!/bin/bash\n")
         archive.writestr("android_ota/profiles/standard-pm.json", b"{}\n")
         archive.writestr("android_ota/profiles/qzx-yunos-4.4.json", b"{}\n")
     return buffer.getvalue()
@@ -100,6 +101,10 @@ def test_write_provenance_records_exact_commit_and_runs(tmp_path: Path) -> None:
         runs=runs,
     )
 
+    first = path.read_bytes()
+    MODULE.write_provenance(output, tag="v1.13.10", commit_sha="a" * 40,
+                            version="1.13.10", build=42, runs=dict(reversed(list(runs.items()))))
+    assert path.read_bytes() == first
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data == {
         "tag": "v1.13.10",
@@ -118,6 +123,25 @@ def test_write_provenance_records_exact_commit_and_runs(tmp_path: Path) -> None:
             build=42,
             runs=runs,
         )
+
+
+def test_promote_rejects_controller_in_player_slot(tmp_path: Path) -> None:
+    source = tmp_path / 'artifacts'
+    _complete_artifacts(source)
+    player = source / 'lan-media-wall-player-android-release'
+    (player / 'app-release.apk').unlink()
+    split = source / 'lan-media-wall-controller-android-release/app-arm64-v8a-release.apk'
+    (player / split.name).write_bytes(split.read_bytes())
+    for root in (source, player):
+        with pytest.raises(ValueError, match='artifact role'):
+            MODULE.verify_android_apks(root, version='1.19.17', build=1207,
+                expected_cert_sha256=_CERT, aapt2='aapt2', apksigner='apksigner',
+                runner=_FakeRunner("package: name='com.example.remote_flutter' "
+                                   "versionCode='3207' versionName='1.19.17'\n"
+                                   "native-code: 'arm64-v8a'\n", _certs(_CERT)))
+    with pytest.raises(ValueError, match='app-release.apk|Player'):
+        MODULE.promote(source, tmp_path / 'release', 'v1.19.17')
+    assert not list((tmp_path / 'release').glob('*Player-Android.apk'))
 
 
 def test_promote_rejects_unknown_artifact_directory(tmp_path: Path) -> None:
@@ -152,6 +176,7 @@ def test_promote_rejects_qzx_bundle_missing_detector_exe(tmp_path: Path) -> None
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr("OTA检测.bat", "﻿@echo off\r\npause\r\n".encode("utf-8"))
         archive.writestr("android_ota/android_ota_diag.py", b"# source\n")
+        archive.writestr("qzx_control_plane_diag.sh", b"#!/bin/bash\n")
         archive.writestr("android_ota/profiles/standard-pm.json", b"{}\n")
         archive.writestr("android_ota/profiles/qzx-yunos-4.4.json", b"{}\n")
     _write(
@@ -210,7 +235,7 @@ class _FakeRunner:
 
 def _badging(version: str, code: int) -> str:
     return (
-        f"package: name='com.jieoz' versionCode='{code}' "
+        f"package: name='com.jieoz.lanmediawall.player' versionCode='{code}' "
         f"versionName='{version}' compileSdkVersion='34'\n"
     )
 
@@ -243,6 +268,25 @@ def test_verify_android_apks_accepts_matching_version_and_signer(tmp_path: Path)
     )
     assert any(Path(c[0]).name == "aapt2" for c in runner.calls)
     assert any(Path(c[0]).name == "apksigner" for c in runner.calls)
+
+
+@pytest.mark.parametrize('filename,code,package,abi,problem', [
+    ('app-release.apk', 61, 'com.example.remote_flutter', None, 'application ID'),
+    ('app-arm64-v8a-release.apk', 2061, 'com.jieoz.lanmediawall.player', 'arm64-v8a', 'application ID'),
+    ('app-armeabi-v7a-release.apk', 1061, 'com.example.remote_flutter', 'x86_64', 'ABI'),
+    ('app-x86_64-release.apk', 4061, 'com.example.remote_flutter', None, 'ABI'),
+    ('app-arm64-v8a-release.apk', 2061, 'com.example.remote_flutter', "arm64-v8a' 'armeabi-v7a", 'ABI'),
+])
+def test_reject_uninstallable_update_identity(tmp_path, filename, code, package, abi, problem):
+    (tmp_path / filename).write_bytes(b'apk')
+    badging = f"package: name='{package}' versionCode='{code}' versionName='1.14.13'\n"
+    if abi:
+        badging += f"native-code: '{abi}'\n"
+    with pytest.raises(ValueError, match=problem):
+        MODULE.verify_android_apks(
+            tmp_path, version='1.14.13', build=61, expected_cert_sha256=_CERT,
+            aapt2='aapt2', apksigner='apksigner', runner=_FakeRunner(badging, _certs(_CERT)),
+        )
 
 
 def test_verify_android_apks_rejects_version_mismatch(tmp_path: Path) -> None:

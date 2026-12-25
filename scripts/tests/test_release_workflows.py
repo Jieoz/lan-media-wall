@@ -72,6 +72,26 @@ def test_release_workflow_is_tag_only_and_contains_no_build_commands() -> None:
         assert forbidden not in text
 
 
+def test_release_workflow_publishes_current_changelog_only(tmp_path) -> None:
+    import os
+    import subprocess
+
+    _, data = _load('release-promote.yml')
+    steps = data['jobs']['promote']['steps']
+    action = steps[-1]['with']
+    assert action['body_path'] == 'release-notes.md'
+    assert not action.get('generate_release_notes')
+    command = steps[-2]['run']
+    (tmp_path / 'CHANGELOG.md').write_text(
+        '# Changelog\n\n## 2.0.1\n\n### Fixed\n- 回读\n\n## 2.0.0\n旧内容\n', encoding='utf-8')
+    def run(tag):
+        return subprocess.run(['bash', '-ec', command], cwd=tmp_path,
+                              env=dict(os.environ, GITHUB_REF_NAME=tag))
+    assert run('v2.0.2').returncode != 0
+    assert run('v2.0.1').returncode == 0
+    assert (tmp_path / action['body_path']).read_text(encoding='utf-8').strip() == '### Fixed\n- 回读'
+
+
 def test_release_workflow_requires_all_five_verified_main_runs() -> None:
     text, _ = _load("release-promote.yml")
     for workflow in BUILD_WORKFLOWS:

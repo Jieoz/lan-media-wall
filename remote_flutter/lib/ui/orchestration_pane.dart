@@ -55,8 +55,11 @@ class _OrchestrationPaneState extends State<OrchestrationPane> {
   Widget build(BuildContext context) {
     final state = context.watch<WallState>();
     final groups = state.groups;
+    // A disappearing target must not redirect an existing draft to the first group.
     if (_groupId != null && state.groupById(_groupId!) == null) _groupId = null;
-    _groupId ??= groups.isNotEmpty ? groups.first.groupId : null;
+    if (_draft.isEmpty && _deviceId == null && groups.isNotEmpty) {
+      _groupId ??= groups.first.groupId;
+    }
 
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -99,6 +102,7 @@ class _OrchestrationPaneState extends State<OrchestrationPane> {
                 DropdownButton<String>(
                   isExpanded: true,
                   value: _groupId,
+                  hint: const Text('请重新选择目标分组'),
                   items: [
                     for (final g in groups)
                       DropdownMenuItem(
@@ -107,7 +111,10 @@ class _OrchestrationPaneState extends State<OrchestrationPane> {
                             '${g.name.isEmpty ? g.groupId : g.name} · ${g.members.length}台 · ${g.sync ? "同步" : "各播各的"}'),
                       ),
                   ],
-                  onChanged: (v) => setState(() => _groupId = v),
+                  onChanged: (v) => setState(() {
+                    _groupId = v;
+                    _deviceId = null;
+                  }),
                 ),
                 const SizedBox(height: 8),
                 Align(
@@ -139,9 +146,7 @@ class _OrchestrationPaneState extends State<OrchestrationPane> {
     }
     setState(() {
       _draft.load(result.draft!, currentIndex: result.currentIndex);
-      // 代表清单若带非空 group_id,以它为准,让目标分组与被载入清单保持一致。
-      final loadedGroup = result.draft!.groupId;
-      if (loadedGroup.isNotEmpty) _groupId = loadedGroup;
+      // The stored list may predate a reassignment. Keep the operator's group.
       // 让「单台」区与代表保持一致,便于操作员随后按台核对。
       final repId = result.representative?.deviceId;
       if (repId != null &&
@@ -158,9 +163,7 @@ class _OrchestrationPaneState extends State<OrchestrationPane> {
     final devices = state.wallDevices
         .where((d) => d.status?.online == true)
         .toList();
-    if (_deviceId != null && !devices.any((d) => d.deviceId == _deviceId)) {
-      _deviceId = null;
-    }
+    final unavailable = _deviceId != null && !devices.any((d) => d.deviceId == _deviceId);
     return _Section(
       title: '单台当前播放列表(精确回读某一台)',
       child: Row(children: [
@@ -168,7 +171,10 @@ class _OrchestrationPaneState extends State<OrchestrationPane> {
           isExpanded: true,
           value: _deviceId,
           hint: const Text('选择已连接设备'),
-          items: [for (final d in devices) DropdownMenuItem(
+          items: [
+            if (unavailable) DropdownMenuItem<String>(
+              value: _deviceId, enabled: false, child: Text('$_deviceId · 离线')),
+            for (final d in devices) DropdownMenuItem(
             value: d.deviceId, child: Text(d.deviceName.isEmpty ? d.deviceId : d.deviceName))],
           onChanged: (id) => setState(() {
             _deviceId = id;
@@ -182,8 +188,7 @@ class _OrchestrationPaneState extends State<OrchestrationPane> {
               // The player echoes its exact ordered active playlist and current
               // index in status. Import that as the editable draft instead of
               // constructing a new one from cache inventory.
-              final group = status.activePlaylist!.groupId;
-              _groupId = group.isEmpty ? _groupId : group;
+              _groupId = state.groupById(status.groupId)?.groupId;
             } else if (id != null) {
               // Never leave the previously selected device's playlist armed for
               // a different/legacy box.
@@ -197,7 +202,7 @@ class _OrchestrationPaneState extends State<OrchestrationPane> {
         FilledButton.icon(
           icon: const Icon(Icons.send),
           label: const Text('推送到此设备'),
-          onPressed: _deviceId == null || _draft.isEmpty
+          onPressed: _deviceId == null || unavailable || _draft.isEmpty
               ? null
               // §C 统一工作流：编排栏「推送到此设备」与设备卡「推送内容」共用同一对话框，
               // 用当前草稿作种子；最终二选一 仅下发并缓存 / 缓存完成后播放。
@@ -681,6 +686,10 @@ class _OrchestrationPaneState extends State<OrchestrationPane> {
 
   void _doBarrierPlay(WallState state) {
     try {
+      if (!state.hasOnlineVisualTarget(_groupId!)) {
+        _toast('当前分组没有在线的画面播放端，未替换列表');
+        return;
+      }
       final pid = _newPlaylistId();
       final items = _draft.items;
       state.sendPlaylist(
@@ -705,6 +714,11 @@ class _OrchestrationPaneState extends State<OrchestrationPane> {
   /// 媒体。复用被控端已加载的 playlist_id;老播放器不认 append → 回退 replace(向后兼容)。
   void _doAppend(WallState state) {
     try {
+      final id = _deviceId;
+      if (id != null && state.deviceById(id)?.online != true) {
+        _toast('所选设备已离线，请重新选择设备或分组');
+        return;
+      }
       final items = _draft.items;
       state.sendPlaylist(
         playlistId: _draft.playlistId ?? _newPlaylistId(),
@@ -713,9 +727,9 @@ class _OrchestrationPaneState extends State<OrchestrationPane> {
         loopMode: _draft.loopMode,
         items: items,
         mode: 'append',
-        deviceId: _deviceId,
+        deviceId: id,
       );
-      state.cachePrefetch(items, groupId: _groupId, deviceId: _deviceId);
+      state.cachePrefetch(items, groupId: _groupId, deviceId: id);
       _toast(sentAwaitingAck(
           '追加 ${items.length} 项到${_deviceId == null ? "整组" : "该设备"}当前列表(按 item_id 去重)'));
     } catch (e) {
@@ -841,14 +855,15 @@ class _OrchestrationPaneState extends State<OrchestrationPane> {
     final members = g == null ? const <DeviceStatus>[] : state.membersOf(g.groupId);
     return _Section(
       title: '本家出声设备',
-      child: members.isEmpty
+      child: g == null || members.isEmpty
           ? const Text('本组暂无成员')
           : _AudioMasterPicker(
+              key: ValueKey(g.groupId),
               members: members,
               onApply: (ids) {
                 _runCommand(
                   () => state.setAudioMaster(
-                      groupId: g!.groupId, deviceIds: ids),
+                      groupId: g.groupId, deviceIds: ids),
                   '已指定出声台 ${ids.length} 台',
                 );
               },
@@ -941,7 +956,7 @@ class _GroupVolumeSliderState extends State<_GroupVolumeSlider> {
 }
 
 class _AudioMasterPicker extends StatefulWidget {
-  const _AudioMasterPicker({required this.members, required this.onApply});
+  const _AudioMasterPicker({super.key, required this.members, required this.onApply});
   final List<DeviceStatus> members;
   final void Function(List<String> deviceIds) onApply;
 
@@ -954,6 +969,18 @@ class _AudioMasterPickerState extends State<_AudioMasterPicker> {
     for (final d in widget.members)
       if (d.audioMaster) d.deviceId
   };
+
+  @override
+  void didUpdateWidget(_AudioMasterPicker oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final previous = oldWidget.members.map((d) => d.deviceId).toSet();
+    _selected.retainAll(widget.members.map((d) => d.deviceId));
+    for (final device in widget.members) {
+      if (!previous.contains(device.deviceId) && device.audioMaster) {
+        _selected.add(device.deviceId);
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {

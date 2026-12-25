@@ -80,6 +80,9 @@ def analyze(files: dict[str, str], profile: dict[str, Any]) -> dict[str, Any]:
         )
     elif decision["decision"] == "fallback":
         result["verdict"] = "fallback_activation_required"
+    elif decision["evidence"] == "no-recognized-pm-receipt" and "pm_install" in observed:
+        # A hand-off or timeout is a stage marker, not a negative PM receipt.
+        decision["decision"] = "unknown"
     elif "pm_install" in observed:
         result["verdict"] = "package_manager_failed"
     elif observed:
@@ -153,6 +156,8 @@ def human_report(result: dict[str, Any], profile: dict[str, Any]) -> str:
         lines.append("→ 命中厂商 fallback 规则,需要走 fallback 激活路径。")
     elif verdict == "stopped_before_package_manager_receipt":
         lines.append("→ 有升级阶段痕迹,但没有 PackageManager 回执,升级结果不确定。")
+    elif "pm_install" in stages:
+        lines.append("→ 观察到安装阶段,但没有 PackageManager 回执,升级结果不确定。")
     else:
         lines.append("→ 未捕获到稳定的升级阶段或 PackageManager 回执,无法判定。")
 

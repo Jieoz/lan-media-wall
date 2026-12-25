@@ -302,18 +302,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           content: Text('请先保持 Controller 与播放端连接在当前 Broker 模式')));
       return;
     }
-    final eligible = state.devices
-        .where((d) => d.online &&
-            (d.configCapabilities?.supportsTransportConfigure ?? false))
-        .toList(growable: false);
-    if (eligible.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('当前 Broker 上没有在线且支持还原 P2P 的播放端')));
-      return;
-    }
     final selected = await _selectBrokerMigrationDevices(
       context,
-      eligible,
+      state,
       title: '选择一台要还原到 P2P 的播放端',
       confirmLabel: '清除并还原',
       singleSelection: true,
@@ -328,7 +319,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('还原到 P2P'),
-        content: const Text('将先通过当前 Broker 清除所选播放端的 Broker 配置，'
+        content: Text('将先通过当前 Broker 清除 ${selected.single} 的 Broker 配置，'
             '收到持久化回读后，再把控制端切换到自动发现/P2P。请勿中途关闭应用。'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false),
@@ -339,6 +330,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
     );
     if (!mounted || confirmed != true) return;
+    final reason = _transportUnavailable(state.deviceById(selected.single));
+    if (reason != null || state.isP2p || state.connectionMode != ConnectionMode.broker ||
+        state != context.read<WallState>()) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text('${reason ?? "连接方式已变更"}，未执行还原'),
+      ));
+      return;
+    }
     final future = state.restoreDevicesToP2p(selected);
     await showDialog<void>(
       context: context,
@@ -378,6 +377,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ],
       ),
     );
+    if (mounted && _mode != state.connectionMode) {
+      setState(() => _mode = state.connectionMode);
+    }
   }
 
   Future<void> _startBulkBrokerMigration(WallState state) async {
@@ -400,19 +402,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
       );
       return;
     }
-    final eligible = state.devices
-        .where((d) => d.online &&
-            (d.configCapabilities?.supportsTransportConfigure ?? false))
-        .toList(growable: false);
-    if (eligible.isEmpty) {
+    final selected = await _selectBrokerMigrationDevices(context, state);
+    if (!mounted || selected == null || selected.isEmpty) return;
+    if (state != context.read<WallState>() ||
+        selected.any((id) => _transportUnavailable(state.deviceById(id)) != null)) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-            content: Text('没有在线且支持批量 Broker 配置的播放端；请先升级到 1.18.7')),
+        const SnackBar(content: Text('所选设备状态已变化，请重新选择')),
       );
       return;
     }
-    final selected = await _selectBrokerMigrationDevices(context, eligible);
-    if (!mounted || selected == null || selected.isEmpty) return;
     final future = state.migrateDevicesToBroker(
       deviceIds: selected,
       host: host,
@@ -434,110 +432,105 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 }
 
+String? _transportUnavailable(DeviceStatus? device) {
+  if (device == null || !device.online) return '设备离线';
+  if (device.deviceId.trim().isEmpty) return '缺少设备 ID';
+  final capabilities = device.configCapabilities;
+  if (capabilities == null) return '未上报配置能力';
+  if (!capabilities.supportsTransportConfigure) return '不支持切换连接方式';
+  return null;
+}
+
 Future<Set<String>?> _selectBrokerMigrationDevices(
   BuildContext context,
-  List<DeviceStatus> devices, {
+  WallState state, {
   String title = '选择要迁移的播放端',
   String confirmLabel = '开始迁移',
   bool singleSelection = false,
 }) async {
-  final selected = singleSelection
-      ? <String>{}
-      : devices.map((d) => d.deviceId).toSet();
+  final selected = <String>{
+    if (!singleSelection)
+      for (final d in state.devices)
+        if (_transportUnavailable(d) == null) d.deviceId,
+  };
   return showDialog<Set<String>>(
     context: context,
-    builder: (ctx) => StatefulBuilder(
-      builder: (ctx, setLocal) => AlertDialog(
-        title: Text(title),
-        content: SizedBox(
-          width: 520,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (!singleSelection) Row(children: [
-                TextButton(
-                  onPressed: () => setLocal(() {
-                    selected
-                      ..clear()
-                      ..addAll(devices.map((d) => d.deviceId));
-                  }),
-                  child: const Text('全选'),
-                ),
-                TextButton(
-                  onPressed: () => setLocal(selected.clear),
-                  child: const Text('清空'),
-                ),
-                const Spacer(),
-                Text('已选 ${selected.length}/${devices.length}'),
-              ]),
-              if (!singleSelection) Align(
-                alignment: Alignment.centerLeft,
-                child: Wrap(
-                  spacing: 6,
-                  runSpacing: 4,
-                  children: [
-                    for (final group in ({
-                      for (final d in devices) d.groupId,
-                    }.toList()..sort()))
-                      FilterChip(
-                        label: Text(group.isEmpty ? '未分组' : group),
-                        selected: devices
-                            .where((d) => d.groupId == group)
-                            .every((d) => selected.contains(d.deviceId)),
-                        onSelected: (enabled) => setLocal(() {
-                          final ids = devices
-                              .where((d) => d.groupId == group)
-                              .map((d) => d.deviceId);
-                          if (enabled) {
-                            selected.addAll(ids);
-                          } else {
-                            selected.removeAll(ids);
-                          }
-                        }),
-                      ),
-                  ],
-                ),
-              ),
+    builder: (ctx) => AnimatedBuilder(
+      animation: state,
+      builder: (ctx, _) => StatefulBuilder(builder: (ctx, setLocal) {
+        final devices = state.devices;
+        final eligible = <String>{};
+        final groups = <String, Set<String>>{};
+        for (final d in devices) {
+          if (_transportUnavailable(d) != null) continue;
+          eligible.add(d.deviceId);
+          (groups[d.groupId] ??= <String>{}).add(d.deviceId);
+        }
+        // Drop invalidated choices, but never opt a newly online player in.
+        selected.retainAll(eligible);
+        return AlertDialog(
+          title: Text(title),
+          content: SizedBox(
+            width: 520,
+            height: 440,
+            child: ListView(children: [
+              if (singleSelection)
+                Text('可还原 ${eligible.length}/${devices.length} · 每次一台')
+              else ...[
+                Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [
+                  TextButton(
+                    onPressed: () => setLocal(() => selected.addAll(eligible)),
+                    child: const Text('全选'),
+                  ),
+                  TextButton(onPressed: () => setLocal(selected.clear), child: const Text('清空')),
+                  Text('已选 ${selected.length} · 可迁移 ${eligible.length}/${devices.length}'),
+                ]),
+                Wrap(spacing: 6, runSpacing: 4, children: [
+                  for (final group in groups.keys.toList()..sort())
+                    FilterChip(
+                      label: Text(group.isEmpty ? '未分组' : group),
+                      selected: selected.containsAll(groups[group]!),
+                      onSelected: (enabled) => setLocal(() {
+                        if (enabled) {
+                          selected.addAll(groups[group]!);
+                        } else {
+                          selected.removeAll(groups[group]!);
+                        }
+                      }),
+                    ),
+                ]),
+              ],
               const Divider(),
-              SizedBox(
-                height: 360,
-                child: ListView(
-                  children: [
-                    for (final d in devices)
-                      CheckboxListTile(
-                        dense: true,
-                        value: selected.contains(d.deviceId),
-                        title: Text(d.deviceName?.isNotEmpty == true
-                            ? d.deviceName!
-                            : d.deviceId),
-                        subtitle: Text(
-                            '${d.deviceId} · ${d.groupId} · ${d.appVersion ?? "未知版本"}'),
-                        onChanged: (v) => setLocal(() {
-                          if (v == true) {
-                            if (singleSelection) selected.clear();
-                            selected.add(d.deviceId);
-                          } else {
-                            selected.remove(d.deviceId);
-                          }
-                        }),
-                      ),
-                  ],
+              if (devices.isEmpty) const Text('当前设备墙没有播放端'),
+              for (final d in devices)
+                CheckboxListTile(
+                  dense: true,
+                  value: selected.contains(d.deviceId),
+                  title: Text(d.deviceName?.isNotEmpty == true ? d.deviceName! : d.deviceId),
+                  subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text('${d.deviceId} · ${d.groupId} · ${d.appVersion ?? "未知版本"}'),
+                    if (_transportUnavailable(d) case final String reason) Text(reason),
+                  ]),
+                  onChanged: !eligible.contains(d.deviceId) ? null : (value) => setLocal(() {
+                    if (value == true) {
+                      if (singleSelection) selected.clear();
+                      selected.add(d.deviceId);
+                    } else {
+                      selected.remove(d.deviceId);
+                    }
+                  }),
                 ),
-              ),
-            ],
+            ]),
           ),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
-          FilledButton(
-            onPressed: selected.isEmpty
-                ? null
-                : () => Navigator.pop(ctx, Set<String>.from(selected)),
-            child: Text(confirmLabel),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+            FilledButton(
+              onPressed: selected.isEmpty ? null : () => Navigator.pop(ctx, Set<String>.of(selected)),
+              child: Text(confirmLabel),
+            ),
+          ],
+        );
+      }),
     ),
   );
 }

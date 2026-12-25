@@ -206,6 +206,9 @@ class MediaServer:
                     fh.write(chunk)
                     hasher.update(chunk)
                     remaining -= len(chunk)
+        except asyncio.CancelledError:
+            self._unlink(tmp)
+            raise
         except OSError as exc:
             self._unlink(tmp)
             log.warning("media write failed: %s", exc)

@@ -1,7 +1,7 @@
 # LAN Media Wall — Windows 10 Player
 
-> **版本 v1.19.16+1206。** 本版使旧预加载/计划起播在导航和控制操作后失效，
-> 并阻止停止期间返回的旧音乐 EOF 快照恢复播放。
+> **版本 v1.19.17+1207。** 控制端可回读 Windows 的有序画面列表。缓存后播放不会被普通恢复指令提前启动，
+> 后续独立播放可用新的会话直接起播。切歌时忽略前一首的结束通知，暂停时不再执行循环纠偏。
 > 安装版使用 `%LOCALAPPDATA%\LAN Media Wall Player` 下的 `state` 和 `cache`。首次运行会从安装目录的 `state\state.json` 导入已有身份，保留原文件。显式配置的目录优先，旧缓存不会自动搬移。
 > 使用 `--broker` 可兼任 Broker。内置 Broker 和本机播放器共用 `topology.p2p_listen_port`（默认 8770），注册表和媒体目录放在状态目录下的 `broker.json` 和 `media`。
 > 详细变更见根目录 CHANGELOG。以下 v1.19.1 及更早内容为历史变更。

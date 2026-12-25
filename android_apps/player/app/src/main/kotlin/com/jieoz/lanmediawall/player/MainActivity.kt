@@ -75,7 +75,7 @@ class MainActivity : AppCompatActivity() {
         val (ctl, decision) = PlayerBackends.createController(applicationContext, settings.videoBackend)
         ctl.init()
         backendDecisionLabel = decision.label()
-        ctl.currentVolumePercent = settings.volume
+        ctl.setAudio(settings.volume, settings.muted)
         ctl.attachSurface(binding.videoSurface)
         // §6.1: the image layer for type=="image" playlist items. Without this
         // PlayerController.showImage() is a no-op (imageView stays null).
